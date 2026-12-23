@@ -1,9 +1,8 @@
 /**
  * Manual activity creation — threshold loading + TSS computation.
  *
- * Mirrors the threshold-resolution logic used during Strava sync
- * (src/app/api/sync/strava/route.ts) so that a manually entered activity is
- * scored with the exact same engine and the same athlete thresholds.
+ * Thresholds are resolved here for both manual entry and the Garmin import, so
+ * that every activity is scored with the exact same engine and the same athlete thresholds.
  *
  * See documentation/activity_creation/activity_creation_data.md (Étape 3).
  */
@@ -147,7 +146,7 @@ function engineSport(slug: string): string {
 }
 
 /**
- * Load the athlete's thresholds, replicating the Strava sync resolution:
+ * Load the athlete's thresholds, shared by manual entry and import:
  * - FTP: cycling-specific, then any sport
  * - threshold pace: running-specific, else derived from VMA (× 0.85)
  * - LTHR: stored, else 85 % of HRmax

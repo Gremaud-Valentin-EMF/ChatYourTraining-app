@@ -40,6 +40,9 @@ export async function updateSession(request: NextRequest) {
   const protectedPaths = [
     "/dashboard",
     "/calendar",
+    "/chat",
+    "/objectives",
+    "/onboarding",
     "/health",
     "/integrations",
     "/profile",

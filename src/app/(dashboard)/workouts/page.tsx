@@ -15,13 +15,11 @@ import {
   DeleteConfirmationModal,
 } from "@/components/ui";
 import {
-  loadUserThresholds,
-  computeManualTSS,
   getSportFields,
-  parsePaceToSeconds,
   isMvpSport,
   deriveActivityStatus,
 } from "@/lib/calculations/manual-activity";
+import { createSession, INTENSITY_OPTIONS, validateSession } from "@/lib/sessions";
 import { recomputeAndStoreTrainingLoad } from "@/lib/calculations/persist-training-load";
 import {
   Plus,
@@ -121,6 +119,7 @@ export default function WorkoutsPage() {
     avgPower: "",
     avgHr: "",
     maxHr: "",
+    intensity: "",
     rpe: 0,
     description: "",
   });
@@ -128,6 +127,7 @@ export default function WorkoutsPage() {
   const [sports, setSports] = useState<SportOption[]>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSavingSession, setIsSavingSession] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [newSession, setNewSession] = useState(getDefaultSessionState);
   const [deletingActivityId, setDeletingActivityId] = useState<string | null>(
     null
@@ -153,14 +153,8 @@ export default function WorkoutsPage() {
   };
 
   const sportOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    activities.forEach((activity) => {
-      const name = activity.sport?.name;
-      if (!name) return;
-      if (!map.has(name)) {
-        map.set(name, activity.sport.name_fr || name);
-      }
-    });
+    // Toute la liste, pas seulement les sports de la page affichée.
+    const map = new Map(sports.map((s) => [s.name, s.name_fr || s.name]));
 
     const sorted = Array.from(map.entries()).sort((a, b) =>
       a[1].localeCompare(b[1], "fr")
@@ -170,26 +164,15 @@ export default function WorkoutsPage() {
       { value: "all", label: "Tous sports" },
       ...sorted.map(([value, label]) => ({ value, label })),
     ];
-  }, [activities]);
+  }, [sports]);
 
-  const sourceOptions = useMemo(() => {
-    const uniqueSources = new Set<IntegrationProvider>();
-    activities.forEach((activity) => {
-      uniqueSources.add(activity.source);
-    });
-
-    const sortedSources = Array.from(uniqueSources).sort((a, b) =>
-      sourceLabels[a].localeCompare(sourceLabels[b], "fr")
-    );
-
-    return [
-      { value: "all", label: "Toutes sources" },
-      ...sortedSources.map((source) => ({
-        value: source,
-        label: sourceLabels[source],
-      })),
-    ];
-  }, [activities]);
+  const sourceOptions = [
+    { value: "all", label: "Toutes sources" },
+    ...(Object.keys(sourceLabels) as IntegrationProvider[]).map((source) => ({
+      value: source,
+      label: sourceLabels[source],
+    })),
+  ];
 
 
   useEffect(() => {
@@ -228,7 +211,7 @@ export default function WorkoutsPage() {
           tss,
           source,
           intensity,
-          sports (name, name_fr, color, icon)
+          sports!inner (name, name_fr, color, icon)
         `,
           { count: "exact" }
         )
@@ -257,7 +240,7 @@ export default function WorkoutsPage() {
 
         query = query.gte(
           "scheduled_date",
-          startDate.toISOString().split("T")[0]
+          toLocalDateString(startDate)
         );
       }
 
@@ -269,7 +252,8 @@ export default function WorkoutsPage() {
         query = query.eq("source", filters.source);
       }
 
-      const trimmedSearch = searchQuery.trim();
+      // Ces caractères ont un sens dans le filtre PostgREST.
+      const trimmedSearch = searchQuery.replace(/[%_,()."\\*]/g, " ").trim();
       if (trimmedSearch) {
         const searchValue = `%${trimmedSearch}%`;
         query = query.or(
@@ -353,149 +337,34 @@ export default function WorkoutsPage() {
 
   const handleOpenModal = () => {
     setNewSession(getDefaultSessionState());
+    setFormError(null);
     setIsModalOpen(true);
   };
 
   const handleCreateSession = async () => {
-    const { status, scheduledDate, completedDate } = deriveActivityStatus({
-      plannedDate: newSession.plannedDate,
-      realizedDate: newSession.realizedDate,
-      todayStr: toLocalDateString(new Date()),
-    });
-    const realized = status === "completed";
-    if (!newSession.title || !newSession.sportId || !scheduledDate) return;
-    if (realized && !newSession.duration) return;
+    const todayStr = toLocalDateString(new Date());
+    const invalid = validateSession(newSession, todayStr);
+    setFormError(invalid);
+    if (invalid) return;
     setIsSavingSession(true);
     try {
       const {
         data: { user },
       } = await supabase.auth.getUser();
       if (!user) return;
-
-      const slug =
-        sports.find((s) => s.id === newSession.sportId)?.name ?? "other";
-      const durationMin = newSession.duration
-        ? parseInt(newSession.duration, 10)
-        : null;
-      const distanceKm = newSession.distance
-        ? parseFloat(newSession.distance)
-        : null;
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const payload: any = {
-        user_id: user.id,
-        title: newSession.title,
-        sport_id: newSession.sportId,
-        scheduled_date: scheduledDate,
-        description: newSession.description || null,
-        source: "manual",
-        status,
-      };
-
-      if (realized) {
-        // Realized → completed_date set, actual_* filled, TSS computed.
-        payload.completed_date = `${completedDate}T12:00:00`;
-        payload.actual_duration_minutes = durationMin;
-        payload.actual_distance_km = distanceKm;
-        payload.elevation_gain_m = newSession.elevation
-          ? parseInt(newSession.elevation, 10)
-          : null;
-        payload.avg_hr = newSession.avgHr
-          ? parseInt(newSession.avgHr, 10)
-          : null;
-        payload.max_hr = newSession.maxHr
-          ? parseInt(newSession.maxHr, 10)
-          : null;
-        payload.avg_power_watts = newSession.avgPower
-          ? parseInt(newSession.avgPower, 10)
-          : null;
-        payload.avg_pace_per_km = newSession.pace || null;
-        payload.rpe = newSession.rpe >= 1 ? newSession.rpe : null;
-
-        const np = newSession.normalizedPower
-          ? parseInt(newSession.normalizedPower, 10)
-          : undefined;
-        if (np) payload.raw_data = { _calculated: { normalized_power: np } };
-
-        // Auto-compute TSS with the athlete's profile thresholds (Étape 3).
-        if (durationMin && durationMin > 0) {
-          const thresholds = await loadUserThresholds(supabase, user.id);
-          const { tss, type } = computeManualTSS(
-            {
-              sportSlug: slug,
-              durationMinutes: durationMin,
-              distanceKm: distanceKm ?? undefined,
-              avgPaceSecondsPerKm: parsePaceToSeconds(newSession.pace),
-              normalizedPower: np,
-              avgPowerWatts: newSession.avgPower
-                ? parseInt(newSession.avgPower, 10)
-                : undefined,
-              avgHr: newSession.avgHr
-                ? parseInt(newSession.avgHr, 10)
-                : undefined,
-              rpe: newSession.rpe >= 1 ? newSession.rpe : undefined,
-            },
-            thresholds
-          );
-          payload.tss = tss;
-          payload.tss_type = type;
-        }
-      } else {
-        // Planned / skipped — planned_* columns plus planned targets (precise
-        // planning); no realized TSS until the session is actually done.
-        payload.planned_duration_minutes = durationMin;
-        payload.planned_distance_km = distanceKm;
-        payload.tss = null;
-
-        const manual: Record<string, number> = {};
-        if (newSession.elevation) {
-          manual.planned_elevation_m = parseInt(newSession.elevation, 10);
-        }
-        const plannedPaceSeconds = parsePaceToSeconds(newSession.pace);
-        if (plannedPaceSeconds) manual.planned_pace_seconds = plannedPaceSeconds;
-
-        // Target load from the planned metrics (RPE excluded — realized only).
-        if (durationMin && durationMin > 0) {
-          const thresholds = await loadUserThresholds(supabase, user.id);
-          const np = newSession.normalizedPower
-            ? parseInt(newSession.normalizedPower, 10)
-            : undefined;
-          const { tss } = computeManualTSS(
-            {
-              sportSlug: slug,
-              durationMinutes: durationMin,
-              distanceKm: distanceKm ?? undefined,
-              avgPaceSecondsPerKm: plannedPaceSeconds,
-              normalizedPower: np,
-              avgPowerWatts: newSession.avgPower
-                ? parseInt(newSession.avgPower, 10)
-                : undefined,
-              avgHr: newSession.avgHr
-                ? parseInt(newSession.avgHr, 10)
-                : undefined,
-            },
-            thresholds
-          );
-          if (tss > 0) manual.planned_tss = tss;
-        }
-
-        if (Object.keys(manual).length > 0) {
-          payload.raw_data = { _manual: manual };
-        }
-      }
-
-      await supabase.from("activities").insert(payload);
-
-      // US-13: a realized session changes the load series → refresh training_load.
-      if (realized) {
-        await recomputeAndStoreTrainingLoad(supabase, user.id);
-      }
-
+      await createSession(
+        supabase,
+        user.id,
+        newSession,
+        sports.find((s) => s.id === newSession.sportId)?.name ?? "other",
+        newSession.description,
+        todayStr
+      );
       setIsModalOpen(false);
       setNewSession(getDefaultSessionState());
       await refreshActivitiesFromFirstPage();
     } catch (error) {
-      console.error("Error creating session:", error);
+      setFormError(error instanceof Error ? error.message : "Une erreur est survenue.");
     } finally {
       setIsSavingSession(false);
     }
@@ -521,6 +390,7 @@ export default function WorkoutsPage() {
         .delete()
         .eq("id", activityId)
         .eq("user_id", user.id);
+      await recomputeAndStoreTrainingLoad(supabase, user.id);
 
       await refreshActivitiesFromFirstPage();
       setDeleteTarget(null);
@@ -778,7 +648,7 @@ export default function WorkoutsPage() {
         <div className="text-center py-12">
           <p className="text-muted mb-4">Aucune activité trouvée</p>
           <p className="text-sm text-muted mb-6">
-            Connectez Strava ou Whoop pour importer automatiquement vos
+            Connectez Garmin pour importer automatiquement vos
             séances.
           </p>
           <Link href="/integrations">
@@ -1092,9 +962,7 @@ export default function WorkoutsPage() {
         title={
           newSessionStatus === "completed"
             ? "Ajouter une séance réalisée"
-            : newSessionStatus === "skipped"
-              ? "Séance manquée"
-              : "Planifier une séance"
+            : "Planifier une séance"
         }
         size="lg"
       >
@@ -1145,14 +1013,21 @@ export default function WorkoutsPage() {
           </div>
 
           {/* Statut déduit de la combinaison des deux dates */}
-          {(newSessionStatus === "completed" ||
-            newSessionStatus === "skipped") && (
+          {newSessionRealized && (
             <p className="text-xs text-muted">
-              {newSessionStatus === "completed"
-                ? "Séance réalisée : le TSS sera calculé automatiquement."
-                : "Date planifiée passée sans réalisation → séance manquée (skipped)."}
+              Séance réalisée : le TSS sera calculé automatiquement.
             </p>
           )}
+
+          <Select
+            label="Intensité"
+            value={newSession.intensity}
+            onChange={(value) =>
+              setNewSession((prev) => ({ ...prev, intensity: value }))
+            }
+            placeholder="Choisissez une intensité"
+            options={INTENSITY_OPTIONS}
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Input
@@ -1304,6 +1179,12 @@ export default function WorkoutsPage() {
             onChange={(e) => setNewSession(prev => ({ ...prev, description: e.target.value }))}
           />
 
+          {formError && (
+            <p role="alert" className="text-sm text-error">
+              {formError}
+            </p>
+          )}
+
           <div className="flex justify-end gap-3">
             <Button variant="ghost" onClick={() => setIsModalOpen(false)}>
               Annuler
@@ -1315,8 +1196,7 @@ export default function WorkoutsPage() {
               disabled={
                 !newSession.title ||
                 !newSession.sportId ||
-                (!newSession.plannedDate && !newSession.realizedDate) ||
-                (newSessionRealized && !newSession.duration)
+                (!newSession.plannedDate && !newSession.realizedDate)
               }
             >
               Ajouter

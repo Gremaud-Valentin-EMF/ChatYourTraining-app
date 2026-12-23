@@ -3,35 +3,8 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
 import { Button, Input } from "@/components/ui";
 import { Mail, Lock } from "lucide-react";
-
-const MAX_ATTEMPTS = 5;
-const LOCK_DURATION_MS = 15 * 60 * 1000;
-
-interface AttemptRecord {
-  count: number;
-  lockedUntil: number | null;
-}
-
-function getAttemptRecord(email: string): AttemptRecord {
-  try {
-    const raw = localStorage.getItem(`login_attempts_${email}`);
-    if (!raw) return { count: 0, lockedUntil: null };
-    return JSON.parse(raw) as AttemptRecord;
-  } catch {
-    return { count: 0, lockedUntil: null };
-  }
-}
-
-function saveAttemptRecord(email: string, record: AttemptRecord) {
-  localStorage.setItem(`login_attempts_${email}`, JSON.stringify(record));
-}
-
-function clearAttemptRecord(email: string) {
-  localStorage.removeItem(`login_attempts_${email}`);
-}
 
 function formatRemaining(ms: number): string {
   const totalSeconds = Math.ceil(ms / 1000);
@@ -43,7 +16,6 @@ function formatRemaining(ms: number): string {
 
 export default function LoginPage() {
   const router = useRouter();
-  const supabase = createClient();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -79,57 +51,27 @@ export default function LoginPage() {
     return () => clearInterval(interval);
   }, [lockRemaining]);
 
-  // Check lock state whenever email changes
-  useEffect(() => {
-    if (!email) return;
-    const record = getAttemptRecord(email);
-    if (record.lockedUntil && record.lockedUntil > Date.now()) {
-      const remaining = record.lockedUntil - Date.now();
-      setLockRemaining(remaining);
-      setError(`Compte temporairement bloqué. Réessayez dans ${formatRemaining(remaining)}.`);
-    } else {
-      setLockRemaining(0);
-    }
-  }, [email]);
-
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-
-    // Check if currently locked
-    const record = getAttemptRecord(email);
-    if (record.lockedUntil && record.lockedUntil > Date.now()) {
-      const remaining = record.lockedUntil - Date.now();
-      setLockRemaining(remaining);
-      setError(`Compte temporairement bloqué. Réessayez dans ${formatRemaining(remaining)}.`);
-      return;
-    }
-
     setIsLoading(true);
-
     try {
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
-
-      if (error) {
-        const updated: AttemptRecord = {
-          count: record.count + 1,
-          lockedUntil: record.count + 1 >= MAX_ATTEMPTS
-            ? Date.now() + LOCK_DURATION_MS
-            : null,
-        };
-        saveAttemptRecord(email, updated);
-
-        if (updated.lockedUntil) {
-          const remaining = updated.lockedUntil - Date.now();
-          setLockRemaining(remaining);
-          setError(`Compte temporairement bloqué. Réessayez dans ${formatRemaining(remaining)}.`);
-        } else {
-          setError("E-mail ou mot de passe incorrect.");
-        }
+      const response = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 423) {
+        const remaining = Math.max(1000, Date.parse(data.lockedUntil) - Date.now());
+        setLockRemaining(remaining);
+        setError(`Compte temporairement bloqué. Réessayez dans ${formatRemaining(remaining)}.`);
         return;
       }
-
-      clearAttemptRecord(email);
+      if (!response.ok) {
+        setError(data.error ?? "Une erreur est survenue. Veuillez réessayer.");
+        return;
+      }
       router.push("/dashboard");
       router.refresh();
     } catch {
@@ -165,7 +107,12 @@ export default function LoginPage() {
           type="email"
           placeholder="Votre email"
           value={email}
-          onChange={(e) => setEmail(e.target.value)}
+          onChange={(e) => {
+            setEmail(e.target.value);
+            // Le blocage concerne un compte, pas l'appareil.
+            setLockRemaining(0);
+            setError(null);
+          }}
           leftIcon={<Mail className="h-5 w-5" />}
           required
           autoComplete="email"

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useCallback } from "react";
+import { useCallback, useEffect, useId } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { X } from "lucide-react";
@@ -31,6 +31,7 @@ export function Modal({
   closeOnEscape = true,
   className,
 }: ModalProps) {
+  const titleId = useId();
   const handleEscape = useCallback(
     (e: KeyboardEvent) => {
       if (e.key === "Escape" && closeOnEscape) {
@@ -72,6 +73,9 @@ export function Modal({
 
       {/* Modal */}
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={title ? titleId : undefined}
         className={cn(
           "relative w-full bg-dark-50 rounded-2xl border border-dark-200 shadow-2xl",
           "animate-slide-up",
@@ -84,7 +88,7 @@ export function Modal({
           <div className="flex items-start justify-between p-6 border-b border-dark-200">
             <div>
               {title && (
-                <h2 className="text-xl font-semibold text-foreground">
+                <h2 id={titleId} className="text-xl font-semibold text-foreground">
                   {title}
                 </h2>
               )}

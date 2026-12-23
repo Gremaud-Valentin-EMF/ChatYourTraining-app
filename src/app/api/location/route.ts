@@ -24,10 +24,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Invalid coordinates" }, { status: 400 });
     }
 
-    // Round coordinates to 2 decimals for cache lookup
-    const roundedLat = Math.round(latitude * 100) / 100;
-    const roundedLon = Math.round(longitude * 100) / 100;
-
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { error } = await (supabase as any)
       .from("users")
@@ -42,13 +38,6 @@ export async function POST(request: Request) {
       console.error("Error updating location:", error);
       return NextResponse.json({ error: "Failed to update location" }, { status: 500 });
     }
-
-    // Invalidate weather cache for this location
-    await supabase
-      .from("weather_cache")
-      .delete()
-      .eq("latitude", roundedLat)
-      .eq("longitude", roundedLon);
 
     return NextResponse.json({ success: true });
   } catch (error) {

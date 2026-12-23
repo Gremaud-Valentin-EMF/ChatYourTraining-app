@@ -131,7 +131,7 @@ export default function HomePage() {
                 icon: <Activity className="h-6 w-6" />,
                 title: "Sync automatique",
                 description:
-                  "Connectez Strava, Whoop et Garmin pour centraliser automatiquement toutes vos données.",
+                  "Connectez Garmin pour centraliser automatiquement toutes vos données.",
               },
               {
                 icon: <Zap className="h-6 w-6" />,

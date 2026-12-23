@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
-import OpenAI from "openai";
+import { createClient } from "@/lib/supabase/server";
+import { completeJson } from "@/lib/coach/llm";
+import { MAX_A_PER_YEAR } from "@/lib/objectives";
 
 type ObjectiveFamily = "competition" | "performance" | "wellness";
 type ObjectivePriority = "A" | "B" | "C";
@@ -189,18 +191,6 @@ function detectRecoveryConflicts(objectives: ObjectiveItem[]): Alert[] {
 
 // ─── LLM helpers ─────────────────────────────────────────────────────────────
 
-let openai: OpenAI | null = null;
-function getOpenAI(): OpenAI {
-  if (!openai) openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  return openai;
-}
-
-function getProvider(): "openai" | "gemini" {
-  const env = process.env.AI_PROVIDER?.toLowerCase();
-  if (env === "gemini" || env === "openai") return env;
-  return process.env.GOOGLE_GEMINI_API_KEY ? "gemini" : "openai";
-}
-
 const PRIORITY_LABELS: Record<ObjectivePriority, string> = {
   A: "Haute", B: "Moyenne", C: "Basse",
 };
@@ -315,55 +305,13 @@ nutritionnel précis → "warning".
 Si aucun problème détecté : {"alerts": []}`;
 }
 
-async function analyzeWithOpenAI(
-  objectives: ObjectiveItem[],
-  target_hours: number,
-  sports: string[]
-): Promise<Alert[]> {
-  const response = await getOpenAI().chat.completions.create({
-    model: process.env.OPENAI_CHAT_MODEL || "gpt-4o",
-    messages: [{ role: "user", content: buildAnalysisPrompt(objectives, target_hours, sports) }],
-    temperature: 0.1,
-    stream: false,
-    response_format: { type: "json_object" },
-  });
-
-  const content = response.choices[0]?.message?.content || "{}";
-  const parsed = JSON.parse(content);
-  return Array.isArray(parsed.alerts) ? parsed.alerts : [];
-}
-
-async function analyzeWithGemini(
-  objectives: ObjectiveItem[],
-  target_hours: number,
-  sports: string[]
-): Promise<Alert[]> {
-  const apiKey = process.env.GOOGLE_GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GOOGLE_GEMINI_API_KEY not configured");
-
-  const model = process.env.GOOGLE_GEMINI_MODEL || "gemini-1.5-flash";
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: buildAnalysisPrompt(objectives, target_hours, sports) }] }],
-        generationConfig: { temperature: 0.1, maxOutputTokens: 2048 },
-      }),
-    }
+function parseAlerts(raw: unknown): Alert[] {
+  const alerts = (raw as { alerts?: unknown })?.alerts;
+  if (!Array.isArray(alerts)) return [];
+  return alerts.filter(
+    (a): a is Alert =>
+      ["critical", "warning", "info"].includes(a?.level) && typeof a?.message === "string"
   );
-
-  if (!response.ok) throw new Error(`Gemini error ${response.status}`);
-
-  const data = await response.json();
-  const parts = data?.candidates?.[0]?.content?.parts;
-  const text = Array.isArray(parts) ? parts.map((p: { text?: string }) => p.text || "").join("") : "";
-  const jsonMatch = text.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return [];
-
-  const parsed = JSON.parse(jsonMatch[0]);
-  return Array.isArray(parsed.alerts) ? parsed.alerts : [];
 }
 
 // ─── Route handler ────────────────────────────────────────────────────────────
@@ -371,32 +319,84 @@ async function analyzeWithGemini(
 const ALERT_ORDER: Record<string, number> = { critical: 0, warning: 1, info: 2 };
 
 export async function POST(request: Request) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
+
   try {
-    const body: AnalyzeRequest = await request.json();
-    const { objectives, target_hours, sports } = body;
+    const body: Partial<AnalyzeRequest> & { saved?: boolean } = await request.json();
+    let { objectives = [], target_hours = 0, sports = [] } = body;
 
-    if (!objectives || objectives.length === 0) {
-      return NextResponse.json({ alerts: [] });
+    // Depuis la page Objectifs : tout est relu en base.
+    if (body.saved) {
+      const [{ data: rows }, { data: mine }] = await Promise.all([
+        supabase.from("objectives").select("*").eq("user_id", user.id).eq("status", "active"),
+        supabase
+          .from("user_sports")
+          .select("target_hours_per_week, sports(name_fr)")
+          .eq("user_id", user.id),
+      ]);
+      const today = new Date().toISOString().slice(0, 10);
+      objectives = (rows ?? [])
+        .filter((o) => !o.event_date || o.event_date >= today)
+        .map((o) => ({
+          ...((o.metadata as Partial<ObjectiveItem> | null) ?? {}),
+          tempId: o.id,
+          family: (o.family as ObjectiveFamily) ?? "competition",
+          // Le type d'épreuve porte le libellé connu des règles de récupération.
+          name: o.event_type || o.name,
+          event_name: o.name,
+          description: o.notes ?? "",
+          priority: o.priority as ObjectivePriority,
+          event_date: o.event_date ?? undefined,
+          target_date: o.target_date ?? undefined,
+          target_time: o.target_time ?? undefined,
+        }));
+      const mySports = (mine ?? []) as unknown as {
+        target_hours_per_week: number | null;
+        sports: { name_fr: string } | null;
+      }[];
+      target_hours = Math.max(0, ...mySports.map((s) => Number(s.target_hours_per_week) || 0));
+      sports = mySports.flatMap((s) => (s.sports ? [s.sports.name_fr] : []));
     }
+    if (objectives.length === 0) return NextResponse.json({ alerts: [] });
+    objectives = objectives.slice(0, 20);
 
-    // Deterministic check — never fails, never depends on AI
+    // Contrôles déterministes : ils ne dépendent pas de l'IA.
     const deterministic = detectRecoveryConflicts(objectives);
+    const perYear = new Map<string, number>();
+    for (const o of objectives) {
+      const year = o.priority === "A" && o.event_date?.slice(0, 4);
+      if (year) perYear.set(year, (perYear.get(year) ?? 0) + 1);
+    }
+    perYear.forEach((count, year) => {
+      if (count > MAX_A_PER_YEAR)
+        deterministic.push({
+          level: "warning",
+          message: `Vous avez ${count} objectifs en priorité A en ${year}. Au-delà de ${MAX_A_PER_YEAR}, il devient difficile d'atteindre un pic de forme pour chacun : passez les autres en priorité B.`,
+        });
+    });
 
-    // Qualitative LLM check — failure is non-fatal
     let llmAlerts: Alert[] = [];
     try {
-      const provider = getProvider();
-      llmAlerts = provider === "gemini"
-        ? await analyzeWithGemini(objectives, target_hours, sports)
-        : await analyzeWithOpenAI(objectives, target_hours, sports);
+      llmAlerts = parseAlerts(
+        await completeJson(
+          buildAnalysisPrompt(objectives, target_hours, sports),
+          AbortSignal.timeout(30_000)
+        )
+      );
     } catch (aiError) {
-      console.error("Objectives AI analysis failed:", aiError);
+      console.error(
+        "Analyse IA des objectifs indisponible :",
+        aiError instanceof Error ? aiError.message : "inconnu"
+      );
     }
 
     const alerts = [...deterministic, ...llmAlerts].sort(
-      (x, y) => (ALERT_ORDER[x.level] ?? 9) - (ALERT_ORDER[y.level] ?? 9)
+      (x, y) => ALERT_ORDER[x.level] - ALERT_ORDER[y.level]
     );
-
     return NextResponse.json({ alerts });
   } catch (error) {
     console.error("Objectives analyze route error:", error);

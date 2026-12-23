@@ -16,16 +16,23 @@ import {
   Select,
   Modal,
   Spinner,
+  Toast,
+  type ToastData,
 } from "@/components/ui";
 import {
-  loadUserThresholds,
-  computeManualTSS,
   getSportFields,
-  parsePaceToSeconds,
   isMvpSport,
   deriveActivityStatus,
 } from "@/lib/calculations/manual-activity";
-import { recomputeAndStoreTrainingLoad } from "@/lib/calculations/persist-training-load";
+import {
+  canMarkDone,
+  createSession,
+  getPlannedTss,
+  INTENSITY_OPTIONS,
+  markSessionDone,
+  validateSession,
+} from "@/lib/sessions";
+import { MarkDoneModal } from "@/components/workouts/mark-done-modal";
 import {
   ChevronLeft,
   ChevronRight,
@@ -72,6 +79,7 @@ interface Activity {
   planned_distance_km: number | null;
   actual_distance_km: number | null;
   tss: number | null;
+  planned_tss: number | null;
   intensity: string | null;
   rpe: number | null;
 }
@@ -246,15 +254,16 @@ export default function CalendarPage() {
     avgPower: "",
     avgHr: "",
     maxHr: "",
+    intensity: "",
     rpe: 0,
     notes: "",
   });
   const [fatigueValue, setFatigueValue] = useState<number | null>(null);
   const [notesValue, setNotesValue] = useState("");
   const [isSavingMetrics, setIsSavingMetrics] = useState(false);
-  const [completingActivityId, setCompletingActivityId] = useState<
-    string | null
-  >(null);
+  const [completingActivity, setCompletingActivity] = useState<Activity | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastData | null>(null);
   const { forecastMap } = useWeatherForecast();
 
   // Get calendar data
@@ -319,6 +328,11 @@ export default function CalendarPage() {
   }, [currentDate]);
 
   const monthStats = useMemo(() => {
+    // Les jours chargés débordent du mois pour compléter les semaines.
+    const prefix = `${year}-${String(month + 1).padStart(2, "0")}`;
+    const monthActivities = activities.filter((a) =>
+      a.scheduled_date.startsWith(prefix)
+    );
     const base = {
       plannedDuration: 0,
       actualDuration: 0,
@@ -327,11 +341,11 @@ export default function CalendarPage() {
       plannedTss: 0,
       actualTss: 0,
       sessions: 0,
-      completedSessions: activities.filter((a) => a.status === "completed")
+      completedSessions: monthActivities.filter((a) => a.status === "completed")
         .length,
     };
 
-    activities.forEach((activity) => {
+    monthActivities.forEach((activity) => {
       // Check if activity was explicitly planned (has planned duration)
       const isPlanned =
         activity.planned_duration_minutes !== null &&
@@ -340,7 +354,7 @@ export default function CalendarPage() {
       if (isPlanned) {
         base.plannedDuration += activity.planned_duration_minutes || 0;
         base.plannedDistance += activity.planned_distance_km || 0;
-        base.plannedTss += activity.tss || 0;
+        base.plannedTss += activity.planned_tss || 0;
         base.sessions += 1;
       }
 
@@ -351,7 +365,7 @@ export default function CalendarPage() {
     });
 
     return base;
-  }, [activities]);
+  }, [activities, year, month]);
 
   const weeklyStats = useMemo(() => {
     const stats = {
@@ -366,7 +380,7 @@ export default function CalendarPage() {
     };
 
     activities.forEach((activity) => {
-      const date = new Date(activity.scheduled_date);
+      const date = new Date(`${activity.scheduled_date}T00:00:00`);
       date.setHours(0, 0, 0, 0);
       if (date >= weekRange.start && date <= weekRange.end) {
         const isPlanned =
@@ -377,7 +391,7 @@ export default function CalendarPage() {
           stats.sessions += 1;
           stats.plannedMinutes += activity.planned_duration_minutes || 0;
           stats.plannedDistance += activity.planned_distance_km || 0;
-          stats.plannedTss += activity.tss || 0;
+          stats.plannedTss += activity.planned_tss || 0;
         }
 
         if (activity.status === "completed") {
@@ -449,8 +463,8 @@ export default function CalendarPage() {
       } = await supabase.auth.getUser();
       if (!user) return;
 
-      const startDate = toLocalDateString(new Date(year, month, 1));
-      const endDate = toLocalDateString(new Date(year, month + 1, 0));
+      const startDate = toLocalDateString(new Date(year, month, -5));
+      const endDate = toLocalDateString(new Date(year, month + 1, 6));
 
       const { data } = await supabase
         .from("activities")
@@ -468,6 +482,7 @@ export default function CalendarPage() {
           tss,
           intensity,
           rpe,
+          manual:raw_data->_manual,
           sports (name, name_fr, color, icon)
         `
         )
@@ -489,6 +504,7 @@ export default function CalendarPage() {
             planned_distance_km: a.planned_distance_km,
             actual_distance_km: a.actual_distance_km,
             tss: a.tss,
+            planned_tss: getPlannedTss(a),
             intensity: a.intensity,
             rpe: a.rpe,
             sport_name: a.sports?.name || "other",
@@ -507,7 +523,13 @@ export default function CalendarPage() {
   // (grace period handled server-side). Non-blocking; reloads on change.
   const reconcileMissedSessions = async () => {
     try {
-      const res = await fetch("/api/activities/reconcile", { method: "POST" });
+      const res = await fetch("/api/activities/reconcile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        }),
+      });
       if (res.ok) {
         const { skipped } = await res.json();
         if (skipped > 0) await loadActivities();
@@ -587,36 +609,24 @@ export default function CalendarPage() {
     setNotesValue(data.notes || "");
   };
 
-  const handleMarkAsDone = async (activity: Activity) => {
-    setCompletingActivityId(activity.id);
-    try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (!user) return;
-
-      await supabase
-        .from("activities")
-        .update({
-          status: "completed",
-          actual_duration_minutes: activity.planned_duration_minutes,
-          actual_distance_km: activity.planned_distance_km,
-          // We can also copy intensity/RPE if they were set in planned, or leave them null for user to refine later
-          // For now, prompt implies taking what was planned.
-        })
-        .eq("id", activity.id)
-        .eq("user_id", user.id);
-
-      await loadActivities();
-      if (selectedDate) {
-        // Refresh day view if we are on the same day (likely yes since we clicked it)
-        // Optimization: we could just update the local state, but reloading ensures consistency
-      }
-    } catch (error) {
-      console.error("Error marking activity as done:", error);
-    } finally {
-      setCompletingActivityId(null);
-    }
+  const handleMarkAsDone = async (rpe: number | null) => {
+    if (!completingActivity) return;
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) throw new Error("Reconnectez-vous pour continuer.");
+    const { usedEstimate } = await markSessionDone(
+      supabase,
+      user.id,
+      completingActivity.id,
+      rpe,
+      toLocalDateString(today)
+    );
+    setCompletingActivity(null);
+    setToast({
+      message: usedEstimate ? "Séance faite — RPE estimé utilisé" : "Séance marquée comme faite",
+    });
+    await loadActivities();
   };
 
   const navigateDate = (direction: number) => {
@@ -711,155 +721,38 @@ export default function CalendarPage() {
     avgPower: "",
     avgHr: "",
     maxHr: "",
+    intensity: "",
     rpe: 0,
     notes: "",
   };
 
   const handleCreateSession = async () => {
-    const { status, scheduledDate, completedDate } = deriveActivityStatus({
-      plannedDate: newSession.plannedDate,
-      realizedDate: newSession.realizedDate,
-      todayStr: toLocalDateString(today),
-    });
-    const realized = status === "completed";
-    if (!newSession.title || !newSession.sportId || !scheduledDate) return;
-    // For a realized session, duration is the only strictly required metric.
-    if (realized && !newSession.duration) return;
+    const todayStr = toLocalDateString(today);
+    const invalid = validateSession(newSession, todayStr);
+    setFormError(invalid);
+    if (invalid) return;
     setIsSavingSession(true);
     try {
       const {
         data: { user },
       } = await supabase.auth.getUser();
       if (!user) return;
-
-      const slug =
-        sports.find((s) => s.id === newSession.sportId)?.name ?? "other";
-      const durationMin = newSession.duration
-        ? parseInt(newSession.duration, 10)
-        : null;
-      const distanceKm = newSession.distance
-        ? parseFloat(newSession.distance)
-        : null;
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const payload: any = {
-        user_id: user.id,
-        title: newSession.title,
-        sport_id: newSession.sportId,
-        scheduled_date: scheduledDate,
-        description: newSession.notes || null,
-        source: "manual",
-        status,
-      };
-
-      if (realized) {
-        // Realized → completed_date set, actual_* filled, TSS computed.
-        payload.completed_date = `${completedDate}T12:00:00`;
-        payload.actual_duration_minutes = durationMin;
-        payload.actual_distance_km = distanceKm;
-        payload.elevation_gain_m = newSession.elevation
-          ? parseInt(newSession.elevation, 10)
-          : null;
-        payload.avg_hr = newSession.avgHr
-          ? parseInt(newSession.avgHr, 10)
-          : null;
-        payload.max_hr = newSession.maxHr
-          ? parseInt(newSession.maxHr, 10)
-          : null;
-        payload.avg_power_watts = newSession.avgPower
-          ? parseInt(newSession.avgPower, 10)
-          : null;
-        payload.avg_pace_per_km = newSession.pace || null;
-        payload.rpe = newSession.rpe >= 1 ? newSession.rpe : null;
-
-        const np = newSession.normalizedPower
-          ? parseInt(newSession.normalizedPower, 10)
-          : undefined;
-        // Store NP where the engine and diagnostics expect it.
-        if (np) payload.raw_data = { _calculated: { normalized_power: np } };
-
-        // Auto-compute TSS with the athlete's profile thresholds (Étape 3).
-        if (durationMin && durationMin > 0) {
-          const thresholds = await loadUserThresholds(supabase, user.id);
-          const { tss, type } = computeManualTSS(
-            {
-              sportSlug: slug,
-              durationMinutes: durationMin,
-              distanceKm: distanceKm ?? undefined,
-              avgPaceSecondsPerKm: parsePaceToSeconds(newSession.pace),
-              normalizedPower: np,
-              avgPowerWatts: newSession.avgPower
-                ? parseInt(newSession.avgPower, 10)
-                : undefined,
-              avgHr: newSession.avgHr
-                ? parseInt(newSession.avgHr, 10)
-                : undefined,
-              rpe: newSession.rpe >= 1 ? newSession.rpe : undefined,
-            },
-            thresholds
-          );
-          payload.tss = tss;
-          payload.tss_type = type;
-        }
-      } else {
-        // Planned / skipped — planned_* columns plus planned targets (precise
-        // planning); no realized TSS until the session is actually done.
-        payload.planned_duration_minutes = durationMin;
-        payload.planned_distance_km = distanceKm;
-        payload.tss = null;
-
-        const manual: Record<string, number> = {};
-        if (newSession.elevation) {
-          manual.planned_elevation_m = parseInt(newSession.elevation, 10);
-        }
-        const plannedPaceSeconds = parsePaceToSeconds(newSession.pace);
-        if (plannedPaceSeconds) manual.planned_pace_seconds = plannedPaceSeconds;
-
-        // Target load from the planned metrics (RPE excluded — realized only).
-        if (durationMin && durationMin > 0) {
-          const thresholds = await loadUserThresholds(supabase, user.id);
-          const np = newSession.normalizedPower
-            ? parseInt(newSession.normalizedPower, 10)
-            : undefined;
-          const { tss } = computeManualTSS(
-            {
-              sportSlug: slug,
-              durationMinutes: durationMin,
-              distanceKm: distanceKm ?? undefined,
-              avgPaceSecondsPerKm: plannedPaceSeconds,
-              normalizedPower: np,
-              avgPowerWatts: newSession.avgPower
-                ? parseInt(newSession.avgPower, 10)
-                : undefined,
-              avgHr: newSession.avgHr
-                ? parseInt(newSession.avgHr, 10)
-                : undefined,
-            },
-            thresholds
-          );
-          if (tss > 0) manual.planned_tss = tss;
-        }
-
-        if (Object.keys(manual).length > 0) {
-          payload.raw_data = { _manual: manual };
-        }
-      }
-
-      await supabase.from("activities").insert(payload);
-
-      // US-13: a realized session changes the load series → refresh training_load.
-      if (realized) {
-        await recomputeAndStoreTrainingLoad(supabase, user.id);
-      }
-
+      const scheduledDate = await createSession(
+        supabase,
+        user.id,
+        newSession,
+        sports.find((s) => s.id === newSession.sportId)?.name ?? "other",
+        newSession.notes,
+        todayStr
+      );
       setIsModalOpen(false);
       setNewSession(defaultNewSession);
-      // Jump the calendar to the new activity's date so it shows up immediately,
-      // even when it lands in another month/week. Changing currentDate/selectedDate
-      // triggers the effects that reload the grid and the day panel.
+      // Va à la date créée, ce qui recharge la grille et le détail du jour.
       const createdDate = new Date(`${scheduledDate}T00:00:00`);
       setSelectedDate(createdDate);
       setCurrentDate(createdDate);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "Une erreur est survenue.");
     } finally {
       setIsSavingSession(false);
     }
@@ -871,6 +764,7 @@ export default function CalendarPage() {
     // Pre-fill only the planned date for a future day. The realized date stays
     // empty by default — the athlete fills it in explicitly.
     const isPastOrToday = baseStr <= toLocalDateString(today);
+    setFormError(null);
     setNewSession({
       ...defaultNewSession,
       plannedDate: isPastOrToday ? "" : baseStr,
@@ -905,7 +799,7 @@ export default function CalendarPage() {
     .map((s) => ({ value: s.id, label: s.name_fr }));
 
   const selectedDateActivities = selectedDate
-    ? getActivitiesForDate(selectedDate.getDate())
+    ? activities.filter((a) => a.scheduled_date === toLocalDateString(selectedDate))
     : [];
   const isFutureSelection =
     selectedDate !== null && selectedDate.getTime() > today.getTime();
@@ -985,7 +879,7 @@ export default function CalendarPage() {
                 className="w-full sm:w-auto"
                 onClick={handleOpenModal}
               >
-                Nouvelle séance
+                Ajouter une activité
               </Button>
             </div>
           </div>
@@ -1216,7 +1110,7 @@ export default function CalendarPage() {
                               : "Repos"}
                           </p>
                           {(() => {
-                            const dateStr = day.date.toISOString().split("T")[0];
+                            const dateStr = toLocalDateString(day.date);
                             const forecast = forecastMap?.get(dateStr);
                             if (!forecast) return null;
                             return (
@@ -1330,9 +1224,9 @@ export default function CalendarPage() {
                           size="sm"
                         >
                           {activity.status === "completed"
-                            ? "TERMINÉ"
+                            ? "✓ FAITE"
                             : activity.status === "skipped"
-                            ? "ANNULÉ"
+                            ? "MANQUÉE"
                             : activity.status === "in_progress"
                             ? "EN COURS"
                             : "À FAIRE"}
@@ -1347,8 +1241,7 @@ export default function CalendarPage() {
                               ? formatDuration(
                                   activity.planned_duration_minutes
                                 )
-                              : "--:--"}{" "}
-                            h
+                              : "--:--"}
                           </p>
                           <p>
                             {activity.planned_distance_km?.toFixed(1) || "--"}{" "}
@@ -1368,19 +1261,18 @@ export default function CalendarPage() {
                         </div>
                       </div>
 
-                      {activity.status === "planned" && (
+                      {canMarkDone(activity, toLocalDateString(today)) && (
                         <Button
                           variant="primary"
                           size="sm"
                           className="w-full mt-3"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleMarkAsDone(activity);
+                            setCompletingActivity(activity);
                           }}
-                          isLoading={completingActivityId === activity.id}
                           leftIcon={<Check className="h-4 w-4" />}
                         >
-                          Marquer comme fait
+                          Marquer comme faite
                         </Button>
                       )}
                     </Card>
@@ -1622,9 +1514,7 @@ export default function CalendarPage() {
         title={
           newSessionStatus === "completed"
             ? "Ajouter une séance réalisée"
-            : newSessionStatus === "skipped"
-              ? "Séance manquée"
-              : "Planifier une séance"
+            : "Planifier une séance"
         }
         size="lg"
       >
@@ -1675,14 +1565,21 @@ export default function CalendarPage() {
           </div>
 
           {/* Statut déduit de la combinaison des deux dates */}
-          {(newSessionStatus === "completed" ||
-            newSessionStatus === "skipped") && (
+          {newSessionRealized && (
             <p className="text-xs text-muted">
-              {newSessionStatus === "completed"
-                ? "Séance réalisée : le TSS sera calculé automatiquement."
-                : "Date planifiée passée sans réalisation → séance manquée (skipped)."}
+              Séance réalisée : le TSS sera calculé automatiquement.
             </p>
           )}
+
+          <Select
+            label="Intensité"
+            value={newSession.intensity}
+            onChange={(value) =>
+              setNewSession((prev) => ({ ...prev, intensity: value }))
+            }
+            placeholder="Choisissez une intensité"
+            options={INTENSITY_OPTIONS}
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <Input
@@ -1841,6 +1738,12 @@ export default function CalendarPage() {
             />
           </div>
 
+          {formError && (
+            <p role="alert" className="text-sm text-error">
+              {formError}
+            </p>
+          )}
+
           <div className="flex justify-end gap-3">
             <Button variant="ghost" onClick={() => setIsModalOpen(false)}>
               Annuler
@@ -1852,8 +1755,7 @@ export default function CalendarPage() {
               disabled={
                 !newSession.title ||
                 !newSession.sportId ||
-                (!newSession.plannedDate && !newSession.realizedDate) ||
-                (newSessionRealized && !newSession.duration)
+                (!newSession.plannedDate && !newSession.realizedDate)
               }
             >
               Ajouter
@@ -1861,6 +1763,14 @@ export default function CalendarPage() {
           </div>
         </div>
       </Modal>
+
+      <MarkDoneModal
+        isOpen={completingActivity !== null}
+        title={completingActivity?.title ?? ""}
+        onClose={() => setCompletingActivity(null)}
+        onConfirm={handleMarkAsDone}
+      />
+      <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );
 }

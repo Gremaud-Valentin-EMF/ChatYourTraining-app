@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { addDays, safeTimezone, todayIn } from "@/lib/dates";
 
 /**
  * Reconcile missed planned sessions → "skipped".
@@ -18,7 +19,7 @@ import { createClient } from "@/lib/supabase/server";
  * calendar on load so missed sessions get reconciled without a scheduler.
  * See documentation/activity_creation/activity_creation_data.md.
  */
-export async function POST() {
+export async function POST(request: Request) {
   try {
     const supabase = await createClient();
     const {
@@ -30,9 +31,8 @@ export async function POST() {
     }
 
     // Grace period: skip only sessions strictly older than yesterday.
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - 2);
-    const cutoffStr = cutoff.toISOString().split("T")[0];
+    const body = await request.json().catch(() => null);
+    const cutoffStr = addDays(todayIn(safeTimezone(body?.timezone)), -2);
 
     const { data, error } = await supabase
       .from("activities")

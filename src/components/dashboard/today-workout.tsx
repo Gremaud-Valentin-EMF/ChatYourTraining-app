@@ -19,9 +19,11 @@ interface Workout {
   title: string;
   plannedDuration: number;
   actualDuration: number | null;
-  intensity: string;
+  intensity: string | null;
   tss: number;
   status: "planned" | "completed" | "skipped" | "in_progress";
+  /** Récupération insuffisante pour cette intensité (US-16). */
+  tooHard?: boolean;
 }
 
 interface TodayWorkoutProps {
@@ -50,7 +52,7 @@ export function TodayWorkout({ workouts }: TodayWorkoutProps) {
   const statusConfig = {
     planned: { label: "À faire", color: "bg-secondary" },
     completed: { label: "Terminé", color: "bg-success" },
-    skipped: { label: "Annulé", color: "bg-error" },
+    skipped: { label: "Manquée", color: "bg-error" },
     in_progress: { label: "En cours", color: "bg-accent animate-pulse" },
   };
 
@@ -67,11 +69,11 @@ export function TodayWorkout({ workouts }: TodayWorkoutProps) {
     const sportColor = workout.sportColor || getSportColor(workout.sport);
     const isCompleted = workout.status === "completed";
     const durationLabel = isCompleted ? "Durée réalisée" : "Durée prévue";
-    const durationValue = formatDuration(
+    const minutes =
       isCompleted && workout.actualDuration
         ? workout.actualDuration
-        : workout.plannedDuration
-    );
+        : workout.plannedDuration;
+    const durationValue = minutes ? formatDuration(minutes) : "Non précisée";
 
     return (
       <Card
@@ -106,6 +108,12 @@ export function TodayWorkout({ workouts }: TodayWorkoutProps) {
             <h3 className="font-semibold text-lg mb-2 truncate">
               {workout.title}
             </h3>
+
+            {workout.tooHard && (
+              <Badge variant="error" size="sm" className="mb-3">
+                Récupération insuffisante pour une séance de haute intensité
+              </Badge>
+            )}
 
             {/* Metrics */}
             <div className="flex flex-col gap-2 text-sm">
@@ -149,7 +157,9 @@ export function TodayWorkout({ workouts }: TodayWorkoutProps) {
                   }
                   size="sm"
                 >
-                  {intensityLabels[workout.intensity] || workout.intensity}
+                  {workout.intensity
+                    ? intensityLabels[workout.intensity] || workout.intensity
+                    : "Non précisée"}
                 </Badge>
               </div>
             </div>
@@ -157,7 +167,14 @@ export function TodayWorkout({ workouts }: TodayWorkoutProps) {
         </div>
 
         {/* Actions */}
-        <div className="flex items-center gap-3 mt-4 pt-4 border-t border-dark-200">
+        <div className="flex flex-wrap items-center gap-3 mt-4 pt-4 border-t border-dark-200">
+          {workout.tooHard && (
+            <Link href={`/chat?adapt=${workout.id}`} className="flex-1">
+              <Button variant="secondary" size="md" className="w-full">
+                Demander une adaptation au Coach IA
+              </Button>
+            </Link>
+          )}
           <Link href={`/workouts/${workout.id}`} className="flex-1">
             <Button
               variant="primary"

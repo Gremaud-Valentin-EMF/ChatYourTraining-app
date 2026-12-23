@@ -8,10 +8,13 @@
     "start": "next start",
     "lint": "next lint",
     "generate:icons": "node scripts/generate-icons.js",
-    "recalculate-tss": "node scripts/recalculate-tss.js",
+    "recalculate-tss": "vite-node --config vitest.config.ts scripts/recalculate-tss.ts",
     "backfill-training-load": "node scripts/backfill-training-load.js",
     "test:e2e": "playwright test",
-    "test:e2e:report": "playwright show-report"
+    "test:e2e:report": "playwright show-report",
+    "test": "vitest run",
+    "test:db": "node tests/db.mjs",
+    "coach:eval": "vitest run --config vitest.eval.config.ts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.8.0",
@@ -30,6 +33,7 @@
     "tailwind-merge": "^3.4.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@playwright/test": "^1.61.1",
     "@types/node": "^20",
     "@types/react": "^18",
@@ -40,6 +44,7 @@
     "postcss": "^8",
     "sharp": "^0.34.5",
     "tailwindcss": "^3.4.1",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^3.2.7"
   }
 }

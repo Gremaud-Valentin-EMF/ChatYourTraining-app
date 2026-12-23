@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import {
@@ -9,7 +9,9 @@ import {
   Button,
   Spinner,
   Slider,
+  Toast,
   DeleteConfirmationModal,
+  type ToastData,
 } from "@/components/ui";
 import { ArrowLeft, Activity, Check, Trash, Edit, X, Save } from "lucide-react";
 import {
@@ -22,24 +24,28 @@ import type { Json } from "@/types/database";
 import { ActivityStreamChart } from "@/components/workouts/activity-stream-chart";
 import { ActivityNotes } from "@/components/workouts/activity-notes";
 import { FirstVisitRpeModal } from "@/components/workouts/first-visit-rpe-modal";
-import { estimateTSSFromRPE } from "@/lib/calculations/training-load";
+import { canMarkDone, markSessionDone, rpeUpdate } from "@/lib/sessions";
+import { MarkDoneModal } from "@/components/workouts/mark-done-modal";
+import { toLocalDateString } from "@/lib/utils";
 import { getSportFields } from "@/lib/calculations/manual-activity";
 import { recomputeAndStoreTrainingLoad } from "@/lib/calculations/persist-training-load";
 
 const focusByIntensity: Record<string, string> = {
   endurance: "Endurance fondamentale",
-  tempo: "Développement VMA",
+  tempo: "Tempo / allure soutenue",
   threshold: "Seuil / tenue de puissance",
   vo2max: "Augmentation de VO2max",
   recovery: "Récupération active",
+  anaerobic: "Anaérobie",
 };
 
 const intensityOptions = [
   { value: "recovery", label: "Récupération active" },
   { value: "endurance", label: "Endurance fondamentale" },
-  { value: "tempo", label: "Développement VMA" },
+  { value: "tempo", label: "Tempo / allure soutenue" },
   { value: "threshold", label: "Seuil / tenue de puissance" },
   { value: "vo2max", label: "Augmentation de VO2max" },
+  { value: "anaerobic", label: "Anaérobie" },
 ];
 
 // Human label for the TSS calculation method stored in activities.tss_type.
@@ -112,7 +118,8 @@ export default function WorkoutDetailPage({
   const [rpeInput, setRpeInput] = useState<number>(0);
   const [isSavingRpe, setIsSavingRpe] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [isMarkingDone, setIsMarkingDone] = useState(false);
+  const [isMarkDoneOpen, setIsMarkDoneOpen] = useState(false);
+  const [toast, setToast] = useState<ToastData | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [isTssInlineEditing, setIsTssInlineEditing] = useState(false);
   const [isPlannedDurationInlineEditing, setIsPlannedDurationInlineEditing] =
@@ -160,11 +167,6 @@ export default function WorkoutDetailPage({
     planned_if: "",
     if_value: "",
   });
-  const today = useMemo(() => {
-    const now = new Date();
-    now.setHours(0, 0, 0, 0);
-    return now;
-  }, []);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isFirstVisitRpeModalOpen, setIsFirstVisitRpeModalOpen] = useState(false);
 
@@ -472,50 +474,24 @@ export default function WorkoutDetailPage({
     setIsLoading(false);
   };
 
-  const handleMarkAsDone = async () => {
+  const handleMarkAsDone = async (rpe: number | null) => {
     if (!activity) return;
-    const scheduledDate = parseLocalDate(activity.scheduled_date);
-    scheduledDate.setHours(0, 0, 0, 0);
-    if (activity.status !== "planned" || scheduledDate.getTime() > today.getTime())
-      return;
-
-    setIsMarkingDone(true);
-    try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (!user) return;
-
-      await supabase
-        .from("activities")
-        .update({
-          status: "completed",
-          actual_duration_minutes:
-            activity.actual_duration_minutes ?? activity.planned_duration_minutes,
-          actual_distance_km:
-            activity.actual_distance_km ?? activity.planned_distance_km,
-        })
-        .eq("id", activity.id)
-        .eq("user_id", user.id);
-
-      setActivity((prev) =>
-        prev
-          ? {
-              ...prev,
-              status: "completed",
-              actual_duration_minutes:
-                prev.actual_duration_minutes ?? prev.planned_duration_minutes ?? null,
-              actual_distance_km:
-                prev.actual_distance_km ?? prev.planned_distance_km ?? null,
-            }
-          : prev
-      );
-      await refreshTrainingLoad();
-    } catch (error) {
-      console.error("Error marking activity as done:", error);
-    } finally {
-      setIsMarkingDone(false);
-    }
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) throw new Error("Reconnectez-vous pour continuer.");
+    const { usedEstimate } = await markSessionDone(
+      supabase,
+      user.id,
+      activity.id,
+      rpe,
+      toLocalDateString(new Date())
+    );
+    setIsMarkDoneOpen(false);
+    setToast({
+      message: usedEstimate ? "Séance faite — RPE estimé utilisé" : "Séance marquée comme faite",
+    });
+    await loadActivity();
   };
 
   const openDeleteModal = () => setIsDeleteModalOpen(true);
@@ -523,15 +499,7 @@ export default function WorkoutDetailPage({
   const handleRpeSave = async () => {
     if (!activity) return;
     setIsSavingRpe(true);
-    const nextRpe = Math.min(10, Math.max(0, Math.round(rpeInput)));
-    const updateFields: Record<string, unknown> = { rpe: nextRpe };
-
-    const canOverrideTss = !activity.tss_type || activity.tss_type === "estimated";
-    const durationSec = (activity.actual_duration_minutes ?? activity.planned_duration_minutes ?? 0) * 60;
-    if (canOverrideTss && nextRpe >= 1 && durationSec > 0) {
-      updateFields.tss = estimateTSSFromRPE({ rpe: nextRpe, durationSeconds: durationSec });
-      updateFields.tss_type = "rpe";
-    }
+    const updateFields = rpeUpdate(activity, rpeInput);
 
     const { error } = await supabase
       .from("activities")
@@ -543,10 +511,7 @@ export default function WorkoutDetailPage({
         prev
           ? {
               ...prev,
-              rpe: nextRpe,
-              ...(updateFields.tss !== undefined
-                ? { tss: updateFields.tss as number, tss_type: "rpe" }
-                : {}),
+              ...updateFields,
             }
           : prev
       );
@@ -573,22 +538,12 @@ export default function WorkoutDetailPage({
     if (!activity) return;
 
     try {
-      const updateFields: Record<string, unknown> = { rpe: data.rpe };
-      const canOverrideTss = !activity.tss_type || activity.tss_type === "estimated";
-      const durationSec = (activity.actual_duration_minutes ?? activity.planned_duration_minutes ?? 0) * 60;
-      if (canOverrideTss && data.rpe >= 1 && durationSec > 0) {
-        updateFields.tss = estimateTSSFromRPE({ rpe: data.rpe, durationSeconds: durationSec });
-        updateFields.tss_type = "rpe";
-      }
+      const updateFields = rpeUpdate(activity, data.rpe);
 
       await supabase
         .from("activities")
         .update(updateFields)
         .eq("id", activity.id);
-
-      const tssOverride = updateFields.tss !== undefined
-        ? { tss: updateFields.tss as number, tss_type: "rpe" as const }
-        : {};
 
       // Append comment to description if provided
       if (data.comment.trim()) {
@@ -603,13 +558,13 @@ export default function WorkoutDetailPage({
 
         setActivity((prev) =>
           prev
-            ? { ...prev, rpe: data.rpe, description: newDescription, ...tssOverride }
+            ? { ...prev, ...updateFields, description: newDescription }
             : prev
         );
       } else {
         setActivity((prev) =>
           prev
-            ? { ...prev, rpe: data.rpe, ...tssOverride }
+            ? { ...prev, ...updateFields }
             : prev
         );
       }
@@ -960,10 +915,7 @@ export default function WorkoutDetailPage({
     day: "numeric",
     month: "long",
   });
-  const normalizedScheduled = new Date(scheduledDateLocal);
-  normalizedScheduled.setHours(0, 0, 0, 0);
-  const canMarkAsDone =
-    activity.status === "planned" && normalizedScheduled <= today;
+  const canMarkAsDone = canMarkDone(activity, toLocalDateString(new Date()));
   type BadgeVariant =
     | "default"
     | "success"
@@ -976,7 +928,7 @@ export default function WorkoutDetailPage({
     planned: "Prévu",
     completed: "Réalisé",
     in_progress: "En cours",
-    skipped: "Annulé",
+    skipped: "Manquée",
   };
   const statusVariantMap: Record<string, BadgeVariant> = {
     planned: "outline",
@@ -1623,12 +1575,11 @@ export default function WorkoutDetailPage({
                     <Button
                       variant="primary"
                       size="sm"
-                      onClick={handleMarkAsDone}
-                      isLoading={isMarkingDone}
+                      onClick={() => setIsMarkDoneOpen(true)}
                       leftIcon={<Check className="h-4 w-4" />}
                       className="w-full sm:w-auto"
                     >
-                      Marquer comme fait
+                      Marquer comme faite
                     </Button>
                   )}
                   <Button
@@ -2151,6 +2102,13 @@ export default function WorkoutDetailPage({
         isLoading={isDeleting}
         description={`Supprimer la séance "${activity.title}" et toutes ses données est définitif.`}
       />
+      <MarkDoneModal
+        isOpen={isMarkDoneOpen}
+        title={activity.title}
+        onClose={() => setIsMarkDoneOpen(false)}
+        onConfirm={handleMarkAsDone}
+      />
+      <Toast toast={toast} onClose={() => setToast(null)} />
       <FirstVisitRpeModal
         isOpen={isFirstVisitRpeModalOpen}
         onClose={() => setIsFirstVisitRpeModalOpen(false)}

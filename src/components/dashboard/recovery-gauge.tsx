@@ -29,6 +29,9 @@ interface RecoveryGaugeProps {
   average?: number | null;
   deltaPercent?: number | null;
   label?: string;
+  /** Date de la mesure si elle n'est pas d'aujourd'hui. */
+  staleDate?: string | null;
+  source?: string | null;
 }
 
 const getReadinessStatus = (
@@ -83,7 +86,9 @@ export function RecoveryGauge({
   score,
   average,
   deltaPercent,
-  label = "PRÊT",
+  label = score === null ? "" : score >= 67 ? "PRÊT" : score >= 34 ? "MODÉRÉ" : "FAIBLE",
+  staleDate,
+  source,
 }: RecoveryGaugeProps) {
   // Handle no data case
   if (score === null) {
@@ -98,7 +103,7 @@ export function RecoveryGauge({
         <div className="text-center py-8">
           <p className="text-muted text-sm">Aucune donnée de récupération</p>
           <p className="text-muted text-xs mt-1">
-            Connectez WHOOP pour voir vos données
+            Connectez Garmin pour voir vos données
           </p>
         </div>
       </Card>
@@ -145,7 +150,10 @@ export function RecoveryGauge({
     <Card className="flex flex-col">
       <CardHeader className="items-center pb-0">
         <CardTitle>Récupération</CardTitle>
-        <CardDescription>Score du jour</CardDescription>
+        <CardDescription>
+          {staleDate ? `Mesure du ${staleDate}` : "Score du jour"}
+          {source ? ` · ${source}` : ""}
+        </CardDescription>
       </CardHeader>
       <CardContent className="flex-1 pb-0">
         <ChartContainer

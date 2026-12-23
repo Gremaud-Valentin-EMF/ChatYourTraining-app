@@ -564,4 +564,4 @@ L'utilisateur n'est jamais bloqué — il peut ignorer les alertes et continuer.
 - Natation (natation retirée des sports MVP)
 - CSS (Critical Swim Speed) — inutile sans natation
 - Triathlon — retiré des sports MVP
-- Intégrations Strava / Whoop — proposées après onboarding dans la page Intégrations
+- Intégration Garmin — proposée après onboarding dans la page Intégrations

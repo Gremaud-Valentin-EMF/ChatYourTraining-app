@@ -745,6 +745,32 @@ export function calculateActivityTSS(params: {
 // ============================================================================
 
 /**
+ * Prolonge jusqu'à `today` une série lue en base : les jours sans séance font
+ * baisser ATL et CTL, même si rien n'a été enregistré depuis.
+ */
+export function extendTrainingLoad<
+  T extends { date: string; atl: number; ctl: number; tsb: number },
+>(rows: T[], today: string): { date: string; atl: number; ctl: number; tsb: number }[] {
+  const out: { date: string; atl: number; ctl: number; tsb: number }[] = rows.filter(
+    (r) => r.date <= today
+  );
+  let last = out[out.length - 1];
+  while (last && last.date < today) {
+    const next = new Date(`${last.date}T00:00:00Z`);
+    next.setUTCDate(next.getUTCDate() + 1);
+    const round = (n: number) => Math.round(n * 10) / 10;
+    last = {
+      date: next.toISOString().slice(0, 10),
+      tsb: round(last.ctl - last.atl),
+      atl: round(calculateTrainingPeaksEMA(last.atl, 0, ATL_TIME_CONSTANT)),
+      ctl: round(calculateTrainingPeaksEMA(last.ctl, 0, CTL_TIME_CONSTANT)),
+    };
+    out.push(last);
+  }
+  return out;
+}
+
+/**
  * Calculate new value using TrainingPeaks EMA formula
  * newValue = previousValue + (todayTSS - previousValue) / timeConstant
  */

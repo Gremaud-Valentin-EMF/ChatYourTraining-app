@@ -1,770 +1,260 @@
 import { NextResponse } from "next/server";
+import type OpenAI from "openai";
 import { createClient } from "@/lib/supabase/server";
-import OpenAI from "openai";
-import { randomUUID } from "crypto";
+import { runCoach } from "@/lib/coach/agent";
+import { loadAthleteState } from "@/lib/coach/athlete-state";
+import { buildDossier } from "@/lib/coach/dossier";
+import { getLLM } from "@/lib/coach/llm";
+import { buildSystemMessage } from "@/lib/coach/prompt";
 import {
-  SYSTEM_PROMPT,
-  buildCoachContext,
-  formatContextForPrompt,
-  checkProactiveAlerts,
-  PLAN_GENERATION_PROMPT,
-} from "@/lib/openai/coach";
-import type { InsertTables, Json, Tables } from "@/types/database";
+  acceptedText,
+  acceptProposal,
+  isApproval,
+  ProposalError,
+  readAttachment,
+  setProposalStatus,
+  type Attachment,
+} from "@/lib/coach/proposals";
+import { hasRedFlag, MEDICAL_REPLY, medicalState } from "@/lib/coach/safety";
+import { createToolkit } from "@/lib/coach/tools";
+import { todayIn } from "@/lib/dates";
+import type { Json } from "@/types/database";
 
-// Lazy initialization to avoid build-time errors
-let openai: OpenAI | null = null;
-function getOpenAI(): OpenAI {
-  if (!openai) {
-    openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
-    });
-  }
-  return openai;
-}
+export const maxDuration = 60;
+const DEADLINE_MS = 55_000;
+const HISTORY_LIMIT = 20;
+const MAX_MESSAGE_LENGTH = 4000;
+const UNAVAILABLE = "Le Coach IA est momentanément indisponible. Réessaie dans un instant.";
 
+/**
+ * Événements SSE : `session`, `status`, `content`, `message` (réponse enregistrée,
+ * avec sa pièce jointe), `error`, puis `done`.
+ */
 export async function POST(request: Request) {
-  try {
-    const supabase = await createClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
 
-    if (!user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+  const body = await request.json().catch(() => null);
+  const message = typeof body?.message === "string" ? body.message.trim() : "";
+  if (!message) return NextResponse.json({ error: "Message requis" }, { status: 400 });
+  if (message.length > MAX_MESSAGE_LENGTH)
+    return NextResponse.json({ error: "Message trop long" }, { status: 400 });
 
-    const body = await request.json();
-    const {
-      message,
-      sessionId,
-      includeProactiveAlerts = true,
-      forcePlanMode = false,
-      timezone = 'Europe/Paris',
-    } = body;
-
-    if (!message) {
-      return NextResponse.json({ error: "Message required" }, { status: 400 });
-    }
-
-    // Get or create chat session
-    let currentSessionId = sessionId;
-    if (!currentSessionId) {
-      const sessionPayload: InsertTables<"chat_sessions"> = {
-        user_id: user.id,
-        title: message.substring(0, 50),
-      };
-      const { data: newSession, error: sessionError } = await supabase
-        .from("chat_sessions")
-        .insert(sessionPayload)
-        .select()
-        .single();
-
-      if (sessionError) {
-        console.error("Error creating session:", sessionError);
-        return NextResponse.json(
-          { error: "Failed to create session" },
-          { status: 500 }
-        );
-      }
-
-      currentSessionId = newSession.id;
-    }
-
-    // Build context from database
-    const context = await buildCoachContext(user.id, timezone);
-    const contextPrompt = formatContextForPrompt(context);
-
-    // Check for proactive alerts
-    const alerts = includeProactiveAlerts ? checkProactiveAlerts(context) : [];
-    const alertsPrefix =
-      alerts.length > 0 ? alerts.join("\n\n") + "\n\n---\n\n" : "";
-
-    type ChatHistoryEntry = Pick<Tables<"chat_messages">, "role" | "content">;
-    // Conversation context: only the 20 most recent messages are sent to the LLM
-    // (the full history stays visible in the UI). Fetch the last 20 (desc) then
-    // restore chronological order.
-    const { data: recentMessages } = await supabase
-      .from("chat_messages")
-      .select("role, content")
-      .eq("session_id", currentSessionId)
-      .order("created_at", { ascending: false })
-      .limit(20);
-    const typedRecentMessages = ((recentMessages ??
-      []) as ChatHistoryEntry[]).reverse();
-
-    // Build messages array for AI provider
-    const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-      {
-        role: "system",
-        content: SYSTEM_PROMPT + contextPrompt,
-      },
-      ...typedRecentMessages.map((msg) => ({
-        role: msg.role as "user" | "assistant",
-        content: msg.content,
-      })),
-      {
-        role: "user",
-        content: message,
-      },
-    ];
-
-    // Save user message
-    const userMessagePayload: InsertTables<"chat_messages"> = {
-      session_id: currentSessionId,
-      role: "user",
-      content: message,
-      context_snapshot: context as unknown as Json,
-    };
-    await supabase.from("chat_messages").insert(userMessagePayload);
-
-    // Bump the session's last-activity timestamp so the sidebar (ordered by
-    // updated_at desc) reflects the latest message, not just renames/archives.
-    await supabase
+  let sessionId: string;
+  if (body.sessionId) {
+    const { data } = await supabase
       .from("chat_sessions")
-      .update({ updated_at: new Date().toISOString() })
-      .eq("id", currentSessionId);
+      .select("id")
+      .eq("id", String(body.sessionId))
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (!data) return NextResponse.json({ error: "Conversation introuvable" }, { status: 404 });
+    sessionId = data.id;
+  } else {
+    const { data, error } = await supabase
+      .from("chat_sessions")
+      .insert({ user_id: user.id, title: message.slice(0, 50) })
+      .select("id")
+      .single();
+    if (error || !data)
+      return NextResponse.json({ error: "Création de la conversation impossible" }, { status: 500 });
+    sessionId = data.id;
+  }
 
-    const provider = getChatProvider();
-    const planRequested = forcePlanMode || isPlanRequest(message);
-    if (provider === "gemini" && !process.env.GOOGLE_GEMINI_API_KEY) {
-      return NextResponse.json(
-        { error: "GOOGLE_GEMINI_API_KEY is not configured" },
-        { status: 500 }
-      );
-    }
-    if (provider === "openai" && !process.env.OPENAI_API_KEY) {
-      return NextResponse.json(
-        { error: "OPENAI_API_KEY is not configured" },
-        { status: 500 }
-      );
-    }
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      let open = true;
+      const send = (event: Record<string, unknown>) => {
+        if (!open) return;
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        } catch {
+          open = false; // onglet fermé : on termine l'enregistrement sans émettre
+        }
+      };
+      const saveReply = async (content: string, attachment: Attachment | null) => {
+        const { data, error } = await supabase
+          .from("chat_messages")
+          .insert({
+            session_id: sessionId,
+            role: "assistant",
+            content,
+            attachment: attachment as unknown as Json,
+          })
+          .select("id, role, content, attachment, created_at")
+          .single();
+        if (error || !data) throw new Error("Réponse non enregistrée");
+        send({ message: data });
+        return data.id;
+      };
 
-    // Create a readable stream
-    const encoder = new TextEncoder();
+      try {
+        send({ session: sessionId, status: "Je consulte tes données…" });
+        const { data: recent, error: historyError } = await supabase
+          .from("chat_messages")
+          .select("id, role, content, attachment")
+          .eq("session_id", sessionId)
+          .order("created_at", { ascending: false })
+          .limit(HISTORY_LIMIT);
+        if (historyError) throw new Error("Historique illisible");
+        const history = (recent ?? []).reverse();
 
-    const readableStream = new ReadableStream({
-      async start(controller) {
-        let fullResponse = "";
-        const sendChunk = (content: string) => {
-          if (!content) return;
-          fullResponse += content;
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify({ content })}\n\n`)
-          );
+        // « Réessayer » après une panne : le message est déjà enregistré.
+        const last = history[history.length - 1];
+        const retried = last?.role === "user" && last.content === message;
+        if (retried) history.pop();
+        let userMessageId: string | null = retried ? last.id : null;
+        const saveQuestion = async (snapshot: Json | null) => {
+          if (userMessageId) {
+            await supabase
+              .from("chat_messages")
+              .update({ context_snapshot: snapshot })
+              .eq("id", userMessageId);
+          } else {
+            const { data, error } = await supabase
+              .from("chat_messages")
+              .insert({
+                session_id: sessionId,
+                role: "user",
+                content: message,
+                context_snapshot: snapshot,
+              })
+              .select("id")
+              .single();
+            if (error || !data) throw new Error("Message non enregistré");
+            userMessageId = data.id;
+          }
+          await supabase
+            .from("chat_sessions")
+            .update({ updated_at: new Date().toISOString() })
+            .eq("id", sessionId);
         };
 
-        // Send alerts first if any
-        if (alertsPrefix) {
-          sendChunk(alertsPrefix);
+        // 1. Symptôme grave : réponse fixe, sans modèle ni conseil (US-29).
+        if (hasRedFlag(message)) {
+          await saveQuestion(null);
+          send({ content: MEDICAL_REPLY });
+          await saveReply(MEDICAL_REPLY, null);
+          return;
         }
 
-        try {
-          if (planRequested) {
-            try {
-              const planResult = await generatePlanSuggestion({
-                messages,
-                userMessage: message,
-                provider,
-              });
+        const proposals = history.flatMap((m) => {
+          const attachment = readAttachment(m.attachment);
+          return attachment && attachment.type !== "sources" ? [{ id: m.id, attachment }] : [];
+        });
+        const lastProposal = proposals[proposals.length - 1];
+        const medical = medicalState(
+          history.filter((m) => m.role === "user").map((m) => m.content)
+            .concat(message)
+        );
 
-              if (!planResult) {
-                const fallback =
-                  "Je n'ai pas pu générer le plan demandé. Peux-tu reformuler ta demande ?";
-                sendChunk(fallback);
-              } else {
-                if (planResult.summary) {
-                  sendChunk(planResult.summary);
-                  fullResponse += planResult.summary;
-                }
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({
-                      plan: planResult.plan,
-                      planId: planResult.planId,
-                      done: false,
-                    })}\n\n`
-                  )
-                );
-              }
-            } catch (planError) {
-              const fallback = getPlanErrorMessage(planError);
-              sendChunk(fallback);
-            }
-
-            if (fullResponse.trim()) {
-              await supabase.from("chat_messages").insert({
-                session_id: currentSessionId,
-                role: "assistant",
-                content: fullResponse,
-              } as InsertTables<"chat_messages">);
-            }
-
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  done: true,
-                  sessionId: currentSessionId,
-                })}\n\n`
-              )
-            );
-            controller.close();
-            return;
-          }
-
-          if (provider === "gemini") {
-            await streamWithGemini({ messages, onChunk: sendChunk });
-          } else {
-            await streamWithOpenAI({ messages, onChunk: sendChunk });
-          }
-
-          if (!fullResponse.trim()) {
-            const fallback =
-              "Désolé, je n'ai pas pu générer de réponse pour le moment. Réessaie dans une minute.";
-            sendChunk(fallback);
-          }
-
-          // Save assistant response
-          if (fullResponse.trim()) {
-            const assistantMessagePayload: InsertTables<"chat_messages"> = {
-              session_id: currentSessionId,
-              role: "assistant",
-              content: fullResponse,
-            };
-            await supabase.from("chat_messages").insert(assistantMessagePayload);
-          }
-
-          // Send adaptation signal if detected
-          if (isAdaptationDetected(fullResponse)) {
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  adaptationDetected: true,
-                })}\n\n`
-              )
-            );
-          }
-
-          // Send done signal
-          controller.enqueue(
-            encoder.encode(
-              `data: ${JSON.stringify({
-                done: true,
-                sessionId: currentSessionId,
-              })}\n\n`
-            )
-          );
-          controller.close();
-        } catch (error) {
-          console.error("Streaming error:", error);
-          // US-23 AC4: emit a clean, recoverable error event rather than
-          // aborting the stream, so the client can show the standard message
-          // and a "Réessayer" button. The user message was already persisted
-          // above, so nothing is lost.
+        // 2. « Ok » juste après une proposition : on l'applique (US-28).
+        const previous = history[history.length - 1];
+        if (
+          medical !== "active" &&
+          lastProposal?.attachment.status === "pending" &&
+          previous?.id === lastProposal.id &&
+          isApproval(message)
+        ) {
+          await saveQuestion(null);
+          let reply: string;
           try {
-            controller.enqueue(
-              encoder.encode(
-                `data: ${JSON.stringify({
-                  error:
-                    "Le Coach IA est momentanément indisponible. Réessaie dans un instant.",
-                  done: true,
-                })}\n\n`
-              )
-            );
-            controller.close();
-          } catch {
-            controller.error(error);
+            const result = await acceptProposal(supabase, lastProposal.id, todayIn(body.timezone));
+            reply = acceptedText(result);
+            send({ proposal: { id: lastProposal.id, status: "accepted" } });
+          } catch (error) {
+            if (!(error instanceof ProposalError)) throw error;
+            reply = error.message;
+          }
+          send({ content: reply });
+          await saveReply(reply, null);
+          return;
+        }
+
+        // 3. Réponse du modèle, sur un dossier reconstruit à chaque message (US-30).
+        const state = await loadAthleteState(supabase, user.id, body.timezone);
+        const dossier = buildDossier(state);
+        await saveQuestion(dossier as unknown as Json);
+
+        const llm = getLLM();
+        const toolkit = createToolkit({
+          supabase,
+          userId: user.id,
+          state,
+          sourceMessageId: userMessageId,
+        });
+        const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+          {
+            role: "system",
+            content: buildSystemMessage(dossier, {
+              proposal: lastProposal?.attachment,
+              medical,
+            }),
+          },
+          ...history
+            .filter((m) => m.role !== "system")
+            .map((m) => ({ role: m.role as "user" | "assistant", content: m.content })),
+          { role: "user", content: message },
+        ];
+        const startedAt = Date.now();
+        const result = await runCoach({
+          llm,
+          messages,
+          toolkit,
+          useTools: medical !== "active",
+          onText: (content) => send({ content }),
+          onStatus: (status) => send({ status }),
+          signal: AbortSignal.timeout(DEADLINE_MS),
+        });
+        // Mesures d'usage uniquement : aucun contenu de santé dans les journaux.
+        console.info("coach", {
+          model: llm.model,
+          ms: Date.now() - startedAt,
+          tools: result.tools,
+          ...result.tokens,
+        });
+
+        const load = state.load[state.load.length - 1];
+        const recovery = dossier.recuperation.score;
+        const sources = [
+          load && `TSB ${load.tsb}, CTL ${load.ctl}, ATL ${load.atl} (${load.date})`,
+          recovery &&
+            `Récupération ${recovery.value} % (${[dossier.recuperation.source_du_score, recovery.date].filter(Boolean).join(", ")})`,
+          ...toolkit.sources,
+        ].filter((s): s is string => Boolean(s));
+        const attachment: Attachment = toolkit.proposal
+          ? { ...toolkit.proposal, status: "pending", sources }
+          : { type: "sources", sources };
+        await saveReply(result.text, attachment);
+
+        // Une nouvelle proposition remplace celles restées en attente.
+        if (toolkit.proposal) {
+          for (const p of proposals.filter((x) => x.attachment.status === "pending")) {
+            if (await setProposalStatus(supabase, p.id, "replaced"))
+              send({ proposal: { id: p.id, status: "replaced" } });
           }
         }
-      },
-    });
-
-    return new Response(readableStream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
-  } catch (error) {
-    console.error("Chat API error:", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
-  }
-}
-
-type ChatProvider = "openai" | "gemini";
-
-function getChatProvider(): ChatProvider {
-  const envProvider = process.env.AI_PROVIDER?.toLowerCase();
-  if (envProvider === "gemini" || envProvider === "openai") {
-    return envProvider;
-  }
-  return process.env.GOOGLE_GEMINI_API_KEY ? "gemini" : "openai";
-}
-
-type StreamOptions = {
-  messages: OpenAI.Chat.ChatCompletionMessageParam[];
-  onChunk: (content: string) => void;
-};
-
-function isAdaptationDetected(content: string): boolean {
-  const normalized = content.toLowerCase();
-  const keywords = [
-    "je te propose de",
-    "on pourrait adapter",
-    "on pourrait remplacer",
-    "on pourrait annuler",
-    "jour de repos",
-    "adapter la séance",
-    "adapter le planning",
-    "remplacer la séance",
-    "annuler la séance",
-    "réduire l'intensité",
-    "passer à un jour de repos",
-  ];
-  return keywords.some((kw) => normalized.includes(kw));
-}
-
-function isPlanRequest(content: string): boolean {
-  const normalized = content.toLowerCase();
-
-  // Explicit plan requests
-  const explicitPlanKeywords = [
-    "plan d'entrainement",
-    "plan d'entraînement",
-    "plan d entrainement",
-    "programme d'entrainement",
-    "programme d'entraînement",
-    "planning d'entrainement",
-    "calendrier d'entrainement",
-    /plan\s+pour\s+les\s+\d+/,
-  ];
-
-  // Implicit plan requests (adaptation, scheduling)
-  const implicitPlanKeywords = [
-    "adapter le planning",
-    "adapter mon planning",
-    "modifier le planning",
-    "modifier mon planning",
-    "changer le planning",
-    "réorganiser le planning",
-    "ajuster le planning",
-    "revoir le planning",
-    "me faire un planning",
-    "faire un planning",
-    "organiser mes séances",
-    "planifier mes séances",
-    "comment organiser",
-    "que faire cette semaine",
-    "que faire la semaine prochaine",
-    "que dois-je faire",
-    "quoi faire",
-  ];
-
-  // Check explicit keywords
-  for (const keyword of explicitPlanKeywords) {
-    if (typeof keyword === "string" && normalized.includes(keyword)) {
-      return true;
-    }
-    if (keyword instanceof RegExp && keyword.test(normalized)) {
-      return true;
-    }
-  }
-
-  // Check implicit keywords
-  for (const keyword of implicitPlanKeywords) {
-    if (normalized.includes(keyword)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-async function generatePlanSuggestion({
-  messages,
-  userMessage,
-  provider,
-}: {
-  messages: OpenAI.Chat.ChatCompletionMessageParam[];
-  userMessage: string;
-  provider: ChatProvider;
-}) {
-  const planMessages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-    ...messages,
-    {
-      role: "system",
-      content: PLAN_GENERATION_PROMPT,
+      } catch (error) {
+        console.error("Coach indisponible :", error instanceof Error ? error.message : "inconnu");
+        send({ error: UNAVAILABLE });
+      } finally {
+        send({ done: true });
+        if (open) controller.close();
+      }
     },
-    {
-      role: "user",
-      content:
-        userMessage +
-        "\n\nTu dois répondre STRICTEMENT avec le JSON décrit ci-dessus.",
-    },
-  ];
-
-  if (provider === "gemini") {
-    return generatePlanWithGemini(planMessages);
-  }
-
-  return generatePlanWithOpenAI(planMessages);
-}
-
-async function generatePlanWithOpenAI(
-  planMessages: OpenAI.Chat.ChatCompletionMessageParam[]
-) {
-  const response = await getOpenAI().chat.completions.create({
-    model: process.env.OPENAI_CHAT_MODEL || "gpt-4o",
-    messages: planMessages,
-    temperature: 0.5,
-    stream: false,
   });
 
-  const content = response.choices[0]?.message?.content || "";
-  return parsePlanContent(content);
-}
-
-async function generatePlanWithGemini(
-  planMessages: OpenAI.Chat.ChatCompletionMessageParam[]
-) {
-  const apiKey = process.env.GOOGLE_GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GOOGLE_GEMINI_API_KEY is not configured");
-  }
-  const model = process.env.GOOGLE_GEMINI_MODEL || "gemini-1.5-flash";
-  const payload = buildGeminiPayload(planMessages, {
-    temperature: 0.4,
-  });
-
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }
-  );
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      `Gemini plan generation error (${response.status}): ${
-        errorText || response.statusText
-      }`
-    );
-  }
-
-  const data = await response.json();
-  if (data?.error) {
-    throw new Error(data.error.message || "Gemini API returned an error");
-  }
-
-  const candidate = data?.candidates?.[0];
-  const content = extractGeminiText(candidate);
-  if (!content) {
-    console.error("Gemini plan response without text:", data);
-    return null;
-  }
-
-  return parsePlanContent(content);
-}
-
-function parsePlanContent(content: string) {
-  const jsonString = extractJsonBlock(content);
-  if (!jsonString) {
-    console.error("Plan JSON introuvable dans la réponse IA:", content);
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(jsonString);
-    if (!parsed.weeks || !Array.isArray(parsed.weeks)) {
-      throw new Error("Plan invalide");
-    }
-    const planId = randomUUID();
-    return {
-      plan: parsed,
-      planId,
-      summary: parsed.summary || "Voici un plan personnalisé pour toi 👇",
-    };
-  } catch (error) {
-    console.error("Erreur parsing plan:", error, jsonString);
-    return null;
-  }
-}
-
-function extractJsonBlock(text: string): string | null {
-  const firstBrace = text.indexOf("{");
-  const lastBrace = text.lastIndexOf("}");
-  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    return null;
-  }
-  return text.slice(firstBrace, lastBrace + 1);
-}
-
-function getPlanErrorMessage(error: unknown): string {
-  if (
-    error &&
-    typeof error === "object" &&
-    "code" in error &&
-    (error as { code?: string }).code === "insufficient_quota"
-  ) {
-    return "Je suis à court de crédit OpenAI pour générer un plan. Peux-tu réessayer plus tard ?";
-  }
-  if (
-    error &&
-    typeof error === "object" &&
-    "status" in error &&
-    (error as { status?: number }).status === 429
-  ) {
-    return "Je suis temporairement saturé. Réessaie dans quelques minutes pour que je génère ton plan.";
-  }
-  return "Un imprévu empêche la génération du plan. Reformule ta demande ou réessaie dans un instant.";
-}
-
-async function streamWithOpenAI({ messages, onChunk }: StreamOptions) {
-  const model = process.env.OPENAI_CHAT_MODEL || "gpt-4o";
-  const maxTokens =
-    Number(process.env.OPENAI_MAX_OUTPUT_TOKENS) > 0
-      ? Number(process.env.OPENAI_MAX_OUTPUT_TOKENS)
-      : 1500;
-  const stream = await getOpenAI().chat.completions.create({
-    model,
-    messages,
-    stream: true,
-    temperature: 0.7,
-    max_tokens: maxTokens,
-  });
-
-  for await (const chunk of stream) {
-    const content = chunk.choices[0]?.delta?.content || "";
-    if (content) {
-      onChunk(content);
-    }
-  }
-}
-
-async function streamWithGemini({ messages, onChunk }: StreamOptions) {
-  const apiKey = process.env.GOOGLE_GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GOOGLE_GEMINI_API_KEY is not configured");
-  }
-  const model = process.env.GOOGLE_GEMINI_MODEL || "gemini-1.5-flash";
-  const payload = buildGeminiPayload(messages);
-
-  // US-23 AC3: use the SSE streaming endpoint so tokens reach the client
-  // progressively instead of in a single chunk.
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }
-  );
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      `Gemini API error (${response.status}): ${errorText || response.statusText}`
-    );
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error("Gemini API returned no readable stream");
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let emitted = false;
-
-  const flushEvent = (raw: string) => {
-    // An SSE event is one or more "data:" lines; Gemini sends one JSON object.
-    const jsonText = raw
-      .split("\n")
-      .filter((l) => l.startsWith("data:"))
-      .map((l) => l.slice(5).trim())
-      .join("");
-    if (!jsonText || jsonText === "[DONE]") return;
-    try {
-      const parsed = JSON.parse(jsonText);
-      if (parsed?.error) {
-        throw new Error(parsed.error.message || "Gemini API returned an error");
-      }
-      const text = extractGeminiText(parsed?.candidates?.[0]);
-      if (text) {
-        emitted = true;
-        onChunk(text);
-      }
-    } catch (e) {
-      // Re-throw genuine API errors; ignore partial-JSON parse hiccups.
-      if (e instanceof Error && e.message.includes("Gemini API")) throw e;
-    }
-  };
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    // Strip CR so events framed with CRLF split correctly on a blank line.
-    buffer += decoder.decode(value, { stream: true }).replace(/\r/g, "");
-    let sep;
-    // SSE events are separated by a blank line.
-    while ((sep = buffer.indexOf("\n\n")) !== -1) {
-      const event = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      flushEvent(event);
-    }
-  }
-  if (buffer.trim()) flushEvent(buffer);
-
-  if (!emitted) {
-    throw new Error("Gemini API returned no text content");
-  }
-}
-
-function buildGeminiPayload(
-  messages: OpenAI.Chat.ChatCompletionMessageParam[],
-  options?: { temperature?: number; maxOutputTokens?: number }
-) {
-  const contents: { role: "user" | "model"; parts: { text: string }[] }[] = [];
-  const systemParts: string[] = [];
-  const maxTokensEnv = Number(process.env.GOOGLE_GEMINI_MAX_OUTPUT_TOKENS);
-  const maxTokens =
-    options?.maxOutputTokens ??
-    (Number.isFinite(maxTokensEnv) && maxTokensEnv > 0 ? maxTokensEnv : 2048);
-  const temperature =
-    typeof options?.temperature === "number"
-      ? options.temperature
-      : 0.7;
-
-  for (const message of messages) {
-    const text = extractMessageText(message.content);
-    if (!text) continue;
-
-    if (message.role === "system") {
-      systemParts.push(text);
-      continue;
-    }
-
-    contents.push({
-      role: message.role === "assistant" ? "model" : "user",
-      parts: [{ text }],
-    });
-  }
-
-  const payload: Record<string, unknown> = {
-    contents,
-    generationConfig: {
-      temperature,
-      maxOutputTokens: maxTokens,
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
     },
-  };
-
-  if (systemParts.length > 0) {
-    payload.systemInstruction = {
-      role: "system",
-      parts: [{ text: systemParts.join("\n\n") }],
-    };
-  }
-
-  return payload;
-}
-
-function extractMessageText(
-  content: OpenAI.Chat.ChatCompletionMessageParam["content"]
-): string {
-  if (!content) return "";
-  if (typeof content === "string") {
-    return content;
-  }
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (!part) return "";
-        if (typeof part === "string") return part;
-        if (typeof part === "object" && "text" in part) {
-          const text = (part as { text?: unknown }).text;
-          return typeof text === "string" ? text : "";
-        }
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
-  }
-  if (typeof content === "object" && "text" in content) {
-    const text = (content as { text?: unknown }).text;
-    if (typeof text === "string") {
-      return text;
-    }
-  }
-  try {
-    return JSON.stringify(content);
-  } catch {
-    return String(content);
-  }
-}
-
-function extractGeminiText(candidate: unknown): string | null {
-  const parts =
-    (Array.isArray((candidate as { content?: { parts?: unknown[] } })?.content?.parts)
-      ? (candidate as { content?: { parts?: unknown[] } }).content?.parts
-      : undefined) ||
-    (Array.isArray((candidate as { content?: unknown[] })?.content)
-      ? (candidate as { content?: unknown[] }).content
-      : undefined) ||
-    (Array.isArray((candidate as { parts?: unknown[] })?.parts)
-      ? (candidate as { parts?: unknown[] }).parts
-      : undefined) ||
-    [];
-
-  const textSegments: string[] = [];
-  for (const part of parts) {
-    if (!part) continue;
-    if (typeof part === "string" && part.trim()) {
-      textSegments.push(part);
-      continue;
-    }
-    if (typeof part === "object") {
-      const fnCall = (part as { functionCall?: { args?: unknown } }).functionCall;
-      if (fnCall?.args) {
-        const argsText =
-          typeof fnCall.args === "string"
-            ? fnCall.args
-            : JSON.stringify(fnCall.args);
-        if (argsText) {
-          textSegments.push(argsText);
-          continue;
-        }
-      }
-      const textValue = (part as { text?: string }).text;
-      if (typeof textValue === "string" && textValue.trim()) {
-        textSegments.push(textValue.trim());
-        continue;
-      }
-      const serialized = JSON.stringify(part);
-      if (serialized && serialized !== "{}") {
-        textSegments.push(serialized);
-      }
-    }
-  }
-
-  if (textSegments.length === 0) {
-    const fallbackText =
-      typeof (candidate as { text?: string })?.text === "string"
-        ? (candidate as { text?: string }).text?.trim()
-        : null;
-    return fallbackText || null;
-  }
-
-  return textSegments.join("\n\n");
+  });
 }
 
 // Get chat history
@@ -891,12 +381,7 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: "sessionId required" }, { status: 400 });
     }
 
-    // Delete messages first, then session
-    await supabase
-      .from("chat_messages")
-      .delete()
-      .eq("session_id", sessionId);
-
+    // Les messages suivent la conversation (ON DELETE CASCADE).
     const { error } = await supabase
       .from("chat_sessions")
       .delete()

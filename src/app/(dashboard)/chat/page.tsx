@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize from "rehype-sanitize";
@@ -9,8 +10,9 @@ import {
   Button,
   Input,
   Spinner,
-  Badge,
   DeleteConfirmationModal,
+  Toast,
+  type ToastData,
 } from "@/components/ui";
 import {
   Send,
@@ -29,7 +31,12 @@ import {
   ArchiveRestore,
   Search,
   ArrowLeft,
+  X,
 } from "lucide-react";
+import { ProposalCard } from "@/components/chat/proposal-card";
+import { readAttachment } from "@/lib/coach/proposals";
+import type { CoachAlert } from "@/lib/coach/dossier";
+import type { Json } from "@/types/database";
 import { cn } from "@/lib/utils";
 
 interface Message {
@@ -37,6 +44,7 @@ interface Message {
   role: "user" | "assistant";
   content: string;
   created_at: string;
+  attachment?: Json | null;
 }
 
 interface ChatSession {
@@ -46,63 +54,52 @@ interface ChatSession {
   is_archived?: boolean;
 }
 
-interface PlanSession {
-  title: string;
-  sport?: string;
-  duration_minutes?: number;
-  description?: string;
-  intensity?: string;
-  weather_note?: string;
-}
-
-interface PlanDay {
-  date: string;
-  sessions?: PlanSession[];
-}
-
-interface PlanWeek {
-  week_index?: number;
-  focus?: string;
-  days?: PlanDay[];
-}
-
-interface TrainingPlan {
-  summary?: string;
-  weeks: PlanWeek[];
-}
-
-interface PlanSuggestion {
-  id: string;
-  plan: TrainingPlan;
-  createdAt: string;
-  status: "pending" | "saving" | "error";
-}
-
 const quickActions = [
   {
     icon: Activity,
     label: "Analyser ma forme",
     prompt:
       "Peux-tu analyser ma forme actuelle et me dire si je suis prêt pour une séance intense ?",
-    forcePlan: false,
   },
   {
     icon: Zap,
     label: "Séance du jour",
     prompt:
       "Que penses-tu de ma séance prévue aujourd'hui par rapport à ma récupération ?",
-    forcePlan: false,
   },
   {
     icon: Calendar,
     label: "Adapter le planning",
     prompt:
       "Je me sens fatigué, peux-tu me proposer une adaptation de mon planning pour les prochains jours ?",
-    forcePlan: true,
   },
 ];
 
+const timezone = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+  } catch {
+    return "Europe/Paris";
+  }
+};
+
+const ALERT_STYLE: Record<CoachAlert["level"], string> = {
+  info: "border-accent/30 bg-accent/10",
+  warning: "border-warning/30 bg-warning/10",
+  danger: "border-error/30 bg-error/10",
+};
+
 export default function ChatPage() {
+  return (
+    <Suspense fallback={<Spinner size="lg" />}>
+      <Chat />
+    </Suspense>
+  );
+}
+
+function Chat() {
+  const router = useRouter();
+  const adaptId = useSearchParams().get("adapt");
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [currentSession, setCurrentSession] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -111,8 +108,11 @@ export default function ChatPage() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [isDesktop, setIsDesktop] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [planSuggestions, setPlanSuggestions] = useState<PlanSuggestion[]>([]);
-  const [forcePlanMode, setForcePlanMode] = useState(false);
+  const [status, setStatus] = useState("");
+  const [alerts, setAlerts] = useState<CoachAlert[]>([]);
+  const [toast, setToast] = useState<ToastData | null>(null);
+  const [busyProposal, setBusyProposal] = useState<string | null>(null);
+  const [proposalErrors, setProposalErrors] = useState<Record<string, string>>({});
   const [showArchived, setShowArchived] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [contextMenu, setContextMenu] = useState<string | null>(null);
@@ -122,17 +122,11 @@ export default function ChatPage() {
     id: string;
     title: string;
   } | null>(null);
-  const [adaptationDetected, setAdaptationDetected] = useState<string | null>(null);
-  // US-23 AC4: when the LLM is unavailable, surface the standard message and a
-  // retry affordance without losing the user's message.
-  const [coachError, setCoachError] = useState<{
-    text: string;
-    forcePlan: boolean;
-  } | null>(null);
+  // US-23 : message à renvoyer si le coach est indisponible.
+  const [failedMessage, setFailedMessage] = useState<string | null>(null);
+  const closeToast = useCallback(() => setToast(null), []);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-
-  // Removed - now handled by the showArchived useEffect below
 
   useEffect(() => {
     scrollToBottom();
@@ -165,16 +159,17 @@ export default function ChatPage() {
     return () => document.removeEventListener("click", handleClickOutside);
   }, [contextMenu]);
 
-  const loadSessions = async () => {
+  const loadSessions = async (): Promise<ChatSession[]> => {
     try {
       const url = showArchived ? "/api/chat?showArchived=true" : "/api/chat";
       const response = await fetch(url);
       const data = await response.json();
-      if (data.sessions) {
-        setSessions(data.sessions);
-      }
-    } catch (error) {
-      console.error("Error loading sessions:", error);
+      if (!response.ok || !data.sessions) throw new Error();
+      setSessions(data.sessions);
+      return data.sessions;
+    } catch {
+      setToast({ message: "Impossible de charger tes conversations", type: "error" });
+      return [];
     }
   };
 
@@ -183,14 +178,13 @@ export default function ChatPage() {
     try {
       const response = await fetch(`/api/chat?sessionId=${sessionId}`);
       const data = await response.json();
-      if (data.messages) {
-        setMessages(data.messages);
-        setCurrentSession(sessionId);
-        setPlanSuggestions([]);
-        setCoachError(null);
-      }
-    } catch (error) {
-      console.error("Error loading messages:", error);
+      if (!response.ok || !data.messages) throw new Error();
+      setMessages(data.messages);
+      setCurrentSession(sessionId);
+      setFailedMessage(null);
+      setProposalErrors({});
+    } catch {
+      setToast({ message: "Impossible d'ouvrir cette conversation", type: "error" });
     } finally {
       setIsLoading(false);
     }
@@ -200,180 +194,106 @@ export default function ChatPage() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   };
 
-  const handleSend = async (
-    message?: string,
-    options?: { forcePlan?: boolean }
-  ) => {
-    const text = message || inputValue.trim();
+  const setProposalStatus = (messageId: string, next: string) =>
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId && m.attachment && typeof m.attachment === "object"
+          ? { ...m, attachment: { ...(m.attachment as object), status: next } as Json }
+          : m
+      )
+    );
+
+  const handleSend = async (message?: string) => {
+    const text = (message ?? inputValue).trim();
     if (!text || isStreaming) return;
-
-    const shouldForcePlan = options?.forcePlan ?? forcePlanMode;
-    if (forcePlanMode) {
-      setForcePlanMode(false);
-    }
-
-    // Get user timezone
-    const getUserTimezone = () => {
-      try {
-        return Intl.DateTimeFormat().resolvedOptions().timeZone;
-      } catch {
-        return 'Europe/Paris';
-      }
-    };
+    const retry = failedMessage === text;
+    const replyId = `temp-assistant-${Date.now()}`;
+    const now = new Date().toISOString();
 
     setInputValue("");
     setIsStreaming(true);
-    setAdaptationDetected(null);
-    setCoachError(null);
+    setStatus("Le coach réfléchit…");
+    setFailedMessage(null);
+    setMessages((prev) => [
+      ...prev,
+      // En cas de nouvel essai, la question est déjà affichée.
+      ...(retry ? [] : [{ id: `temp-${Date.now()}`, role: "user" as const, content: text, created_at: now }]),
+      { id: replyId, role: "assistant" as const, content: "", created_at: now },
+    ]);
 
-    // Add user message optimistically
-    const userMessage: Message = {
-      id: `temp-${Date.now()}`,
-      role: "user",
-      content: text,
-      created_at: new Date().toISOString(),
+    let saved = false;
+    let failed = false;
+    const handleEvent = (data: Record<string, unknown>) => {
+      if (typeof data.session === "string") setCurrentSession(data.session);
+      if (typeof data.status === "string") setStatus(data.status);
+      if (typeof data.content === "string") {
+        const chunk = data.content;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === replyId ? { ...m, content: m.content + chunk } : m))
+        );
+      }
+      if (data.message) {
+        saved = true;
+        const reply = data.message as Message;
+        setMessages((prev) => prev.map((m) => (m.id === replyId ? reply : m)));
+      }
+      if (data.proposal) {
+        const p = data.proposal as { id: string; status: string };
+        setProposalStatus(p.id, p.status);
+      }
+      if (data.error) failed = true;
     };
-    setMessages((prev) => [...prev, userMessage]);
-
-    // Add empty assistant message for streaming
-    const assistantMessage: Message = {
-      id: `temp-assistant-${Date.now()}`,
-      role: "assistant",
-      content: "",
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, assistantMessage]);
 
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: text,
-          sessionId: currentSession,
-          forcePlanMode: shouldForcePlan,
-          timezone: getUserTimezone(),
-        }),
+        body: JSON.stringify({ message: text, sessionId: currentSession, timezone: timezone() }),
       });
+      if (!response.ok || !response.body) throw new Error("Chat request failed");
 
-      if (!response.ok) throw new Error("Chat request failed");
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error("No reader available");
-
+      const reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let fullContent = "";
-
+      let buffer = "";
       while (true) {
         const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        // Un événement peut arriver en plusieurs morceaux : on attend sa fin.
+        const events = buffer.split("\n\n");
+        buffer = events.pop() ?? "";
+        for (const event of events) {
+          if (event.startsWith("data: ")) handleEvent(JSON.parse(event.slice(6)));
+        }
         if (done) break;
-
-        const chunk = decoder.decode(value);
-        const lines = chunk.split("\n");
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.slice(6));
-
-              // US-23 AC4: backend signalled a recoverable failure mid-stream.
-              if (data.error) {
-                // Drop the empty assistant bubble; keep the user's message.
-                setMessages((prev) => {
-                  const updated = [...prev];
-                  const lastIdx = updated.length - 1;
-                  if (
-                    updated[lastIdx]?.role === "assistant" &&
-                    !updated[lastIdx]?.content
-                  ) {
-                    updated.pop();
-                  }
-                  return updated;
-                });
-                setCoachError({ text, forcePlan: shouldForcePlan });
-                continue;
-              }
-
-              if (data.content) {
-                fullContent += data.content;
-                setMessages((prev) => {
-                  const updated = [...prev];
-                  const lastIdx = updated.length - 1;
-                  if (updated[lastIdx]?.role === "assistant") {
-                    updated[lastIdx] = {
-                      ...updated[lastIdx],
-                      content: fullContent,
-                    };
-                  }
-                  return updated;
-                });
-              }
-
-              if (data.plan) {
-                const planId = data.planId || crypto.randomUUID();
-                setPlanSuggestions((prev) => [
-                  ...prev,
-                  {
-                    id: planId,
-                    plan: data.plan as TrainingPlan,
-                    createdAt: new Date().toISOString(),
-                    status: "pending",
-                  },
-                ]);
-              }
-
-              if (data.adaptationDetected) {
-                setAdaptationDetected(fullContent);
-              }
-
-              if (data.done && data.sessionId) {
-                if (!currentSession) {
-                  setCurrentSession(data.sessionId);
-                  loadSessions();
-                }
-              }
-            } catch {
-              // Ignore parsing errors
-            }
-          }
-        }
       }
-    } catch (error) {
-      console.error("Error sending message:", error);
-      // US-23 AC4: drop the empty assistant bubble (the user message stays),
-      // then surface the standard error + retry affordance.
-      setMessages((prev) => {
-        const updated = [...prev];
-        const lastIdx = updated.length - 1;
-        if (
-          updated[lastIdx]?.role === "assistant" &&
-          !updated[lastIdx]?.content
-        ) {
-          updated.pop();
-        }
-        return updated;
-      });
-      setCoachError({ text, forcePlan: shouldForcePlan });
+      if (!saved) failed = true;
+    } catch {
+      failed = !saved;
     } finally {
+      if (failed) {
+        setMessages((prev) => prev.filter((m) => m.id !== replyId));
+        setFailedMessage(text);
+      }
       setIsStreaming(false);
+      if (!showArchived) loadSessions();
       inputRef.current?.focus();
     }
-  };
-
-  const handleRetry = () => {
-    if (!coachError) return;
-    const { text, forcePlan } = coachError;
-    setCoachError(null);
-    handleSend(text, { forcePlan });
   };
 
   const handleNewChat = () => {
     setCurrentSession(null);
     setMessages([]);
-    setPlanSuggestions([]);
-    setForcePlanMode(false);
-    setAdaptationDetected(null);
-    setCoachError(null);
+    setFailedMessage(null);
+    setProposalErrors({});
+  };
+
+  const patchSession = async (body: Record<string, unknown>) => {
+    const response = await fetch("/api/chat", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error("Session update failed");
   };
 
   const handleRenameStart = (session: ChatSession) => {
@@ -385,18 +305,14 @@ export default function ChatPage() {
   const handleRenameSave = async () => {
     if (!renamingSession || !renameValue.trim()) return;
     try {
-      await fetch("/api/chat", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: renamingSession, title: renameValue.trim() }),
-      });
+      await patchSession({ sessionId: renamingSession, title: renameValue.trim() });
       setSessions((prev) =>
         prev.map((s) =>
           s.id === renamingSession ? { ...s, title: renameValue.trim() } : s
         )
       );
-    } catch (error) {
-      console.error("Error renaming session:", error);
+    } catch {
+      setToast({ message: "Le renommage a échoué", type: "error" });
     }
     setRenamingSession(null);
     setRenameValue("");
@@ -405,53 +321,81 @@ export default function ChatPage() {
   const handleDeleteSession = async () => {
     if (!deleteTarget) return;
     try {
-      await fetch(`/api/chat?sessionId=${deleteTarget.id}`, { method: "DELETE" });
-      if (currentSession === deleteTarget.id) {
-        setCurrentSession(null);
-        setMessages([]);
-        setPlanSuggestions([]);
-      }
+      const response = await fetch(`/api/chat?sessionId=${deleteTarget.id}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) throw new Error();
+      if (currentSession === deleteTarget.id) handleNewChat();
       setSessions((prev) => prev.filter((s) => s.id !== deleteTarget.id));
-    } catch (error) {
-      console.error("Error deleting session:", error);
+      setToast({ message: "Conversation supprimée", type: "success" });
+    } catch {
+      setToast({ message: "La suppression a échoué", type: "error" });
     }
     setDeleteTarget(null);
   };
 
   const handleArchiveSession = async (sessionId: string) => {
     try {
-      await fetch("/api/chat", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId, is_archived: true }),
-      });
+      await patchSession({ sessionId, is_archived: true });
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-    } catch (error) {
-      console.error("Error archiving session:", error);
+      if (currentSession === sessionId) handleNewChat();
+    } catch {
+      setToast({ message: "L'archivage a échoué", type: "error" });
     }
     setContextMenu(null);
   };
 
   const handleUnarchiveSession = async (sessionId: string) => {
     try {
-      await fetch("/api/chat", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId, is_archived: false }),
-      });
+      await patchSession({ sessionId, is_archived: false });
       // It leaves the trash view (which only lists archived sessions).
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-    } catch (error) {
-      console.error("Error restoring session:", error);
+    } catch {
+      setToast({ message: "La restauration a échoué", type: "error" });
     }
     setContextMenu(null);
   };
 
-  // Load sessions on mount and when showArchived changes
   useEffect(() => {
     loadSessions();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showArchived]);
+
+  // Ouverture : alertes du jour, accueil unique, puis dernière conversation.
+  const openedRef = useRef(false);
+  useEffect(() => {
+    if (openedRef.current) return;
+    openedRef.current = true;
+    const open = async () => {
+      const opening = fetch("/api/chat/opening", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timezone: timezone() }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+
+      if (adaptId) {
+        // Arrivée depuis « Demander une adaptation » : nouvelle conversation.
+        router.replace("/chat");
+        handleSend(
+          "Propose-moi une adaptation de ma séance d'aujourd'hui selon mon état du jour."
+        );
+        setAlerts((await opening)?.alerts ?? []);
+        return;
+      }
+      const list = await loadSessions();
+      if (list[0]) await loadMessages(list[0].id);
+      const data = await opening;
+      setAlerts(data?.alerts ?? []);
+      if (data?.welcomeSessionId) {
+        await loadSessions();
+        await loadMessages(data.welcomeSessionId);
+      }
+    };
+    open();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const formatDate = (dateStr: string) => {
     const date = new Date(dateStr);
@@ -467,12 +411,12 @@ export default function ChatPage() {
 
   const renderMessage = (message: Message) => {
     const isUser = message.role === "user";
+    if (!isUser && !message.content) return null; // réponse en cours d'écriture
+    const attachment = readAttachment(message.attachment);
 
     return (
-      <div
-        key={message.id}
-        className={cn("flex gap-3 mb-4", isUser && "flex-row-reverse")}
-      >
+      <div key={message.id}>
+      <div className={cn("flex gap-3 mb-4", isUser && "flex-row-reverse")}>
         <div
           className={cn(
             "h-8 w-8 rounded-full flex items-center justify-center flex-shrink-0",
@@ -496,8 +440,10 @@ export default function ChatPage() {
         >
           <div
             className={cn(
-              "prose prose-sm max-w-none",
-              isUser ? "prose-invert" : ""
+              "max-w-none space-y-3 break-words text-sm leading-relaxed",
+              "[&_ul]:list-disc [&_ul]:space-y-1 [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:space-y-1 [&_ol]:pl-5",
+              "[&_h1]:font-semibold [&_h2]:font-semibold [&_h3]:font-semibold [&_a]:underline",
+              "[&_table]:block [&_table]:overflow-x-auto [&_td]:pr-3 [&_th]:pr-3 [&_th]:text-left",
             )}
           >
             <ReactMarkdown
@@ -507,187 +453,78 @@ export default function ChatPage() {
               {message.content}
             </ReactMarkdown>
           </div>
+          {attachment?.sources && attachment.sources.length > 0 && (
+            <details className="mt-3 border-t border-dark-200 pt-2 text-xs text-muted">
+              <summary className="cursor-pointer">Données utilisées</summary>
+              <ul className="mt-2 list-disc space-y-1 pl-4">
+                {attachment.sources.map((source) => (
+                  <li key={source}>{source}</li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
+      </div>
+      {attachment && attachment.type !== "sources" && (
+        <ProposalCard
+          proposal={attachment}
+          busy={busyProposal === message.id}
+          disabled={isStreaming}
+          error={proposalErrors[message.id]}
+          onAccept={() => handleProposal(message.id, "accept")}
+          onRefuse={() => handleProposal(message.id, "refuse", attachment.type)}
+          onAdapt={() => prefill(
+            attachment.type === "plan"
+              ? "Adapte ce plan avec ces contraintes : "
+              : "Modifie cette adaptation : "
+          )}
+        />
+      )}
       </div>
     );
   };
 
-  const handleAcceptPlan = async (planId: string) => {
-    const plan = planSuggestions.find((p) => p.id === planId);
-    if (!plan || plan.status === "saving") return;
+  const prefill = (text: string) => {
+    setInputValue(text);
+    inputRef.current?.focus();
+  };
 
-    setPlanSuggestions((prev) =>
-      prev.map((p) =>
-        p.id === planId ? { ...p, status: "saving" } : p
-      )
-    );
-
+  const handleProposal = async (
+    messageId: string,
+    action: "accept" | "refuse",
+    type?: "plan" | "adaptation"
+  ) => {
+    if (busyProposal) return;
+    setBusyProposal(messageId);
+    setProposalErrors((prev) => ({ ...prev, [messageId]: "" }));
     try {
-      const response = await fetch("/api/plans/accept", {
+      const response = await fetch("/api/coach/proposals", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan: plan.plan }),
+        body: JSON.stringify({ messageId, action, timezone: timezone() }),
       });
-
-      if (!response.ok) {
-        throw new Error("Plan accept failed");
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error);
+      setProposalStatus(messageId, action === "accept" ? "accepted" : "refused");
+      if (action === "accept") {
+        setToast({ message: data.message, type: "success" });
+        router.refresh(); // calendrier et tableau de bord relisent leurs données
+      } else {
+        prefill(
+          type === "plan"
+            ? "Ce plan ne me convient pas. Voici ce que je souhaite à la place : "
+            : "Cette adaptation ne me convient pas. Je préfère : "
+        );
       }
-
-      setPlanSuggestions((prev) => prev.filter((p) => p.id !== planId));
     } catch (error) {
-      console.error("Accept plan error:", error);
-      setPlanSuggestions((prev) =>
-        prev.map((p) =>
-          p.id === planId ? { ...p, status: "error" } : p
-        )
-      );
+      setProposalErrors((prev) => ({
+        ...prev,
+        [messageId]:
+          (error instanceof Error && error.message) || "L'action a échoué. Réessaie.",
+      }));
+    } finally {
+      setBusyProposal(null);
     }
-  };
-
-  const handleAdaptPlan = (planId: string) => {
-    const plan = planSuggestions.find((p) => p.id === planId);
-    if (!plan) return;
-    setForcePlanMode(true);
-    setInputValue(
-      "Peux-tu adapter ce plan à mes contraintes (explique ce que tu veux modifier) ?"
-    );
-    inputRef.current?.focus();
-  };
-
-  const handleRefusePlan = (planId: string) => {
-    setPlanSuggestions((prev) => prev.filter((p) => p.id !== planId));
-    setForcePlanMode(true);
-    setInputValue(
-      "Ce plan ne me convient pas. Voici ce que je souhaiterais à la place : "
-    );
-    inputRef.current?.focus();
-  };
-
-  const renderPlanSuggestion = (suggestion: PlanSuggestion) => {
-    return (
-      <Card
-        key={suggestion.id}
-        className="mb-6 border border-accent/30 bg-dark-50"
-      >
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between mb-4">
-          <div>
-            <p className="text-xs text-accent uppercase">Plan IA proposé</p>
-            <h3 className="font-semibold text-lg">
-              {suggestion.plan.weeks.length} semaine
-              {suggestion.plan.weeks.length > 1 ? "s" : ""}
-            </h3>
-            {suggestion.plan.summary && (
-              <p className="text-sm text-muted">{suggestion.plan.summary}</p>
-            )}
-          </div>
-          <Badge variant="outline">
-            {suggestion.status === "saving"
-              ? "Ajout en cours..."
-              : suggestion.status === "error"
-              ? "Erreur"
-              : "Proposé"}
-          </Badge>
-        </div>
-
-        <div className="space-y-4">
-          {suggestion.plan.weeks.map((week, weekIdx) => (
-            <div key={week.week_index ?? weekIdx}>
-              <div className="flex items-center gap-2 mb-2">
-                <h4 className="font-semibold">
-                  Semaine {week.week_index ?? weekIdx + 1}
-                </h4>
-                {week.focus && (
-                  <Badge variant="outline" size="sm">
-                    {week.focus}
-                  </Badge>
-                )}
-              </div>
-              <div className="space-y-2">
-                {week.days && week.days.length > 0 ? (
-                  week.days.map((day, dayIdx) => (
-                    <div
-                      key={`${day.date}-${dayIdx}`}
-                      className="p-3 bg-dark-100 rounded-xl"
-                    >
-                      <p className="text-sm font-semibold mb-2">
-                        {formatPlanDate(day.date)}
-                      </p>
-                      {day.sessions && day.sessions.length > 0 ? (
-                        <div className="space-y-2">
-                          {day.sessions.map((session, sessionIdx) => (
-                            <div
-                              key={`${session.title}-${sessionIdx}`}
-                              className="rounded-lg border border-dark-200 p-3 text-sm"
-                            >
-                              <div className="flex flex-wrap items-center gap-2 justify-between">
-                                <span className="font-medium">
-                                  {session.title}
-                                </span>
-                                <Badge variant="info">
-                                  {session.duration_minutes || "--"} min
-                                </Badge>
-                              </div>
-                              <p className="text-xs text-muted mt-1">
-                                Sport: {session.sport || "N/A"} • Intensité:{" "}
-                                {session.intensity || "N/A"}
-                              </p>
-                              {session.description && (
-                                <p className="mt-2 text-sm">
-                                  {session.description}
-                                </p>
-                              )}
-                              {session.weather_note && (
-                                <p className="mt-1 text-xs text-accent/80 flex items-center gap-1">
-                                  <span>🌤️</span>
-                                  {session.weather_note}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="text-sm text-muted">Repos / Libre</p>
-                      )}
-                    </div>
-                  ))
-                ) : (
-                  <p className="text-sm text-muted">
-                    Aucun jour défini pour cette semaine.
-                  </p>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {suggestion.status === "error" && (
-          <p className="text-sm text-error mt-3">
-            Impossible d&apos;ajouter le plan. Réessaie plus tard.
-          </p>
-        )}
-
-        <div className="flex flex-wrap items-center gap-3 mt-5">
-          <Button
-            onClick={() => handleAcceptPlan(suggestion.id)}
-            disabled={suggestion.status === "saving"}
-          >
-            {suggestion.status === "saving" ? "Ajout..." : "Accepter"}
-          </Button>
-          <Button
-            variant="secondary"
-            onClick={() => handleAdaptPlan(suggestion.id)}
-          >
-            Adapter
-          </Button>
-          <Button
-            variant="ghost"
-            onClick={() => handleRefusePlan(suggestion.id)}
-          >
-            Refuser
-          </Button>
-        </div>
-      </Card>
-    );
   };
 
   const visibleSessions = sessions.filter((s) =>
@@ -912,12 +749,52 @@ export default function ChatPage() {
               <div>
                 <h2 className="font-semibold text-sm">Coach IA</h2>
                 <p className="text-xs text-muted">
-                  Basé sur vos données temps réel
+                  Basé sur tes données réelles
                 </p>
               </div>
             </div>
           </div>
         </div>
+
+        {alerts.length > 0 && (
+          <div className="max-h-48 space-y-2 overflow-y-auto px-4 pt-3" aria-label="Alertes du jour">
+            {alerts.map((alert) => (
+              <div
+                key={alert.id}
+                role="status"
+                className={cn(
+                  "flex flex-col gap-2 rounded-xl border p-3 text-sm sm:flex-row sm:items-start sm:justify-between",
+                  ALERT_STYLE[alert.level]
+                )}
+              >
+                <p>{alert.message}</p>
+                <div className="flex flex-shrink-0 items-center justify-between gap-1">
+                  {alert.action && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={isStreaming}
+                      onClick={() => {
+                        setAlerts((prev) => prev.filter((a) => a.id !== alert.id));
+                        handleSend(alert.action!.prompt);
+                      }}
+                    >
+                      {alert.action.label}
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="Masquer l'alerte"
+                    className="rounded-lg p-1 text-muted hover:text-foreground"
+                    onClick={() => setAlerts((prev) => prev.filter((a) => a.id !== alert.id))}
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Messages area */}
         <div className="flex-1 overflow-y-auto p-4">
@@ -932,9 +809,8 @@ export default function ChatPage() {
               </div>
               <h3 className="text-xl font-semibold mb-2">Coach IA</h3>
               <p className="text-muted text-center max-w-md mb-8">
-                Posez-moi vos questions sur votre entraînement, votre
-                récupération ou votre planning. J&apos;analyse vos données en
-                temps réel pour vous conseiller.
+                Pose-moi tes questions sur ton entraînement, ta récupération ou
+                ton planning. J&apos;analyse tes données réelles pour te conseiller.
               </p>
 
               {/* Quick actions */}
@@ -945,7 +821,7 @@ export default function ChatPage() {
                     variant="interactive"
                     padding="sm"
                     className="cursor-pointer"
-                    onClick={() => handleSend(action.prompt, { forcePlan: action.forcePlan })}
+                    onClick={() => handleSend(action.prompt)}
                   >
                     <div className="flex items-center gap-3">
                       <div className="h-10 w-10 bg-accent/20 rounded-xl flex items-center justify-center flex-shrink-0">
@@ -963,14 +839,13 @@ export default function ChatPage() {
           ) : (
             <>
               {messages.map(renderMessage)}
-              {planSuggestions.map(renderPlanSuggestion)}
               {isStreaming && (
-                <div className="flex items-center gap-2 text-muted text-sm">
+                <div role="status" className="flex items-center gap-2 text-muted text-sm">
                   <Spinner size="sm" />
-                  <span>Le coach réfléchit...</span>
+                  <span>{status}</span>
                 </div>
               )}
-              {coachError && !isStreaming && (
+              {failedMessage && !isStreaming && (
                 <div className="flex flex-col gap-3 rounded-2xl border border-error/30 bg-error/10 p-4 sm:flex-row sm:items-center sm:justify-between">
                   <p className="text-sm text-error">
                     Le Coach IA est momentanément indisponible. Réessaie dans un
@@ -979,7 +854,7 @@ export default function ChatPage() {
                   <Button
                     size="sm"
                     variant="secondary"
-                    onClick={handleRetry}
+                    onClick={() => handleSend(failedMessage)}
                     className="flex-shrink-0"
                   >
                     Réessayer
@@ -990,31 +865,6 @@ export default function ChatPage() {
             </>
           )}
         </div>
-
-        {/* Adaptation detected banner */}
-        {adaptationDetected && !isStreaming && (
-          <div className="mx-4 mt-2 mb-1 p-3 bg-secondary/10 border border-secondary/30 rounded-xl flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Zap className="h-4 w-4 text-secondary flex-shrink-0" />
-              <p className="text-sm text-secondary">
-                Le coach suggère une adaptation de planning
-              </p>
-            </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                setAdaptationDetected(null);
-                handleSend("Formule cette suggestion comme une modification de plan structurée avec les détails (séance, date, action)", {
-                  forcePlan: true,
-                });
-              }}
-              disabled={isStreaming}
-            >
-              Formuler comme modification
-            </Button>
-          </div>
-        )}
 
         {/* Input area */}
         <div className="border-t border-dark-200 p-4">
@@ -1030,20 +880,13 @@ export default function ChatPage() {
                     handleSend();
                   }
                 }}
-                placeholder="Posez votre question au coach..."
+                placeholder="Pose ta question au coach…"
                 className="pr-12"
+                maxLength={4000}
                 disabled={isStreaming}
               />
             </div>
             <div className="flex items-center gap-2">
-              <Button
-                variant={forcePlanMode ? "primary" : "ghost"}
-                size="icon"
-                onClick={() => setForcePlanMode((prev) => !prev)}
-                disabled={isStreaming}
-                aria-label="Demander un plan IA"
-                leftIcon={<Calendar className="h-4 w-4" />}
-              />
               <Button
                 variant="primary"
                 size="icon"
@@ -1054,14 +897,8 @@ export default function ChatPage() {
               />
             </div>
           </div>
-          {forcePlanMode && (
-            <p className="text-xs text-accent mt-2">
-              Vous demandez explicitement une proposition de plan IA.
-            </p>
-          )}
           <p className="text-xs text-muted text-center mt-2">
-            Le coach analyse vos données de récupération, charge et planning en
-            temps réel.
+            Coach sportif, pas médecin : en cas de symptôme inquiétant, consulte.
           </p>
         </div>
       </div>
@@ -1077,18 +914,7 @@ export default function ChatPage() {
             : undefined
         }
       />
+      <Toast toast={toast} onClose={closeToast} />
     </div>
   );
-}
-
-function formatPlanDate(dateString: string) {
-  try {
-    return new Date(dateString).toLocaleDateString("fr-FR", {
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-    });
-  } catch {
-    return dateString;
-  }
 }

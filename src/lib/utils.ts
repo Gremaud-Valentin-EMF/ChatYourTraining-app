@@ -19,8 +19,9 @@ export function formatDistance(km: number): string {
 }
 
 export function formatPace(secondsPerKm: number): string {
-  const minutes = Math.floor(secondsPerKm / 60);
-  const seconds = Math.round(secondsPerKm % 60);
+  const total = Math.round(secondsPerKm);
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
   return `${minutes}:${seconds.toString().padStart(2, "0")} /km`;
 }
 
@@ -34,22 +35,6 @@ export function getRecoveryLabel(score: number): string {
   if (score >= 67) return "Optimal";
   if (score >= 34) return "Modéré";
   return "Faible";
-}
-
-export function getTSBLabel(tsb: number): string {
-  if (tsb > 25) return "Très frais";
-  if (tsb > 5) return "Frais";
-  if (tsb > -10) return "Optimal";
-  if (tsb > -30) return "Fatigué";
-  return "Épuisé";
-}
-
-export function getTSBColor(tsb: number): string {
-  if (tsb > 25) return "text-secondary";
-  if (tsb > 5) return "text-success";
-  if (tsb > -10) return "text-accent";
-  if (tsb > -30) return "text-warning";
-  return "text-error";
 }
 
 export function getSportIcon(sport: string): string {
@@ -77,12 +62,15 @@ export function getSportColor(sport: string): string {
 }
 
 export function daysUntil(dateString: string): number {
-  const targetDate = new Date(dateString);
+  // Une date seule serait lue en UTC : on la prend à minuit local.
+  const targetDate = new Date(
+    dateString.length === 10 ? `${dateString}T00:00:00` : dateString
+  );
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   targetDate.setHours(0, 0, 0, 0);
   const diffTime = targetDate.getTime() - today.getTime();
-  return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  return Math.round(diffTime / (1000 * 60 * 60 * 24));
 }
 
 export function formatDateFr(date: Date | string): string {
@@ -107,4 +95,12 @@ export function toLocalDateString(date: Date): string {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+/** Libellé de l'origine du score de récupération. */
+export function getRecoverySourceLabel(source?: string | null): string | null {
+  if (!source) return null;
+  if (source === "training_readiness") return "Training Readiness";
+  if (source.startsWith("body_battery")) return "Body Battery";
+  return source;
 }

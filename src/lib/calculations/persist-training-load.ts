@@ -7,7 +7,7 @@
  * depuis `training_load`).
  *
  * Call this after any mutation that changes a completed activity's TSS, status
- * or date: Strava/Whoop import, manual creation, edit (TSS/RPE override) and
+ * or date: Garmin import, manual creation, edit (TSS/RPE override) and
  * deletion. Accepts either the server or the browser Supabase client (RLS
  * policy "Users can manage own training load" allows the owner to upsert).
  */
@@ -20,27 +20,34 @@ export async function recomputeAndStoreTrainingLoad(
   userId: string
 ): Promise<{ activityDays: number }> {
   // 1. Load every activity that could contribute to training load.
-  const { data: activities, error } = await supabase
-    .from("activities")
-    .select("scheduled_date, completed_date, tss, status")
-    .eq("user_id", userId);
-
-  if (error) {
-    console.error(
-      "[training_load] failed to load activities:",
-      error.message
-    );
-    return { activityDays: 0 };
+  //    Paged: Supabase caps a response at 1000 rows.
+  const PAGE = 1000;
+  const activities: any[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from("activities")
+      .select("id, scheduled_date, completed_date, tss, external_id")
+      .eq("user_id", userId)
+      .eq("status", "completed")
+      .order("id")
+      .range(from, from + PAGE - 1);
+    if (error) {
+      console.error("[training_load] failed to load activities:", error.message);
+      return { activityDays: 0 };
+    }
+    activities.push(...(data ?? []));
+    if (!data || data.length < PAGE) break;
   }
 
   // 2. Build the daily TSS series — only completed activities count, dated on
   //    their realized day (completed_date) when available.
-  const tssData = (activities || [])
-    .filter((a: any) => a.status === "completed")
+  const tssData = activities
     .map((a: any) => {
-      // completed_date is a timestamptz, scheduled_date a DATE — normalise both
-      // to YYYY-MM-DD so the daily series keys line up.
-      const raw = (a.completed_date || a.scheduled_date) as string | null;
+      // Imported sessions: scheduled_date is the athlete's local day, whereas
+      // completed_date is a UTC instant (a 00:30 run would shift to the day before).
+      const raw = (a.external_id
+        ? a.scheduled_date
+        : a.completed_date || a.scheduled_date) as string | null;
       return { date: raw ? raw.slice(0, 10) : null, tss: a.tss || 0 };
     })
     .filter((d: { date: string | null }): d is { date: string; tss: number } =>
@@ -56,9 +63,8 @@ export async function recomputeAndStoreTrainingLoad(
     return { activityDays: 0 };
   }
 
-  // 4b. Replace the user's stored series. Delete-then-insert keeps the table
-  //     exactly in sync even when the date range shrinks (e.g. the earliest
-  //     activity was deleted), which a plain upsert would not.
+  // 4b. Upsert the series, then drop days outside its range. The table is never
+  //     empty in between, so a failed write cannot wipe the dashboard.
   // Dedupe by date (defensive — a single row per date is required by the
   // UNIQUE(user_id, date) constraint).
   const byDate = new Map<string, Record<string, unknown>>();
@@ -74,14 +80,22 @@ export async function recomputeAndStoreTrainingLoad(
   }
   const rows = Array.from(byDate.values());
 
-  await supabase.from("training_load").delete().eq("user_id", userId);
-  const { error: insertError } = await supabase
-    .from("training_load")
-    .insert(rows);
-
-  if (insertError) {
-    console.error("[training_load] insert failed:", insertError.message);
+  for (let i = 0; i < rows.length; i += 500) {
+    const { error } = await supabase
+      .from("training_load")
+      .upsert(rows.slice(i, i + 500), { onConflict: "user_id,date" });
+    if (error) {
+      console.error("[training_load] upsert failed:", error.message);
+      return { activityDays: 0 };
+    }
   }
+  const dates = rows.map((r) => r.date as string).sort();
+  await supabase.from("training_load").delete().eq("user_id", userId).lt("date", dates[0]);
+  await supabase
+    .from("training_load")
+    .delete()
+    .eq("user_id", userId)
+    .gt("date", dates[dates.length - 1]);
 
   return {
     activityDays: rows.filter((r) => (r.daily_tss as number) > 0).length,

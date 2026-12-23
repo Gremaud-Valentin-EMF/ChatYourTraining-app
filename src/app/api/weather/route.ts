@@ -18,12 +18,12 @@ export async function GET() {
       .eq("id", user.id)
       .single();
 
-    if (!profile?.latitude || !profile?.longitude) {
+    if (profile?.latitude == null || profile?.longitude == null) {
       return NextResponse.json({ error: "Location not available" }, { status: 400 });
     }
 
     // Fetch weather
-    const weather = await getWeatherContext(supabase, profile.latitude, profile.longitude);
+    const weather = await getWeatherContext(profile.latitude, profile.longitude);
 
     return NextResponse.json(weather);
   } catch (error) {

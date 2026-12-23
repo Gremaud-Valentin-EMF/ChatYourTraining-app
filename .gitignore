@@ -43,3 +43,15 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# données personnelles et sessions de navigateur (ne jamais versionner)
+/.playwright-cli/
+/data/
+/supabase/*.zip
+/supabase/*.csv
+/e2e/.auth/
+garmin_tokens*.json
+/.venv-garmin/
+
+# réponses des évaluations du coach
+/evals/results/

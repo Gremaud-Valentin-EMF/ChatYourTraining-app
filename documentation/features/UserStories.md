@@ -208,55 +208,53 @@ _afin de_ maintenir mon planning à jour en cas de changement.
 
 ---
 
-## EPIC-03 — Gestion des intégrations externes (Strava & Whoop)
+## EPIC-03 — Gestion de l'intégration Garmin
+
+> Décision de décembre 2026 : Garmin remplace Strava (US-09) et Whoop (US-10). L'accès personnel n'utilise pas OAuth : un jeton est produit par `scripts/garmin-login.py`.
 
 ---
 
-### US-09 : Connexion au compte Strava via OAuth
+### US-09 : Connexion au compte Garmin — activités
 
 _En tant qu'_ **Athlète**,
-_je veux_ connecter mon compte Strava à ChatYourTraining via OAuth 2.0,
-_afin de_ importer automatiquement mes activités sportives et alimenter le calcul de ma charge d'entraînement.
+_je veux_ connecter mon compte Garmin à ChatYourTraining,
+_afin de_ importer mes activités sportives et alimenter le calcul de ma charge d'entraînement.
 
 **Critères d'acceptation :**
 
-- Étant donné que je clique sur "Connecter Strava" depuis `/integrations`,
-  quand j'autorise l'accès sur la page Strava,
-  alors je suis redirigé vers `/api/strava/callback`, les tokens sont stockés chiffrés en base et le statut passe à `connected` dans l'UI.
+- Étant donné que je colle un jeton Garmin valide dans `/integrations`,
+  quand je valide,
+  alors il est vérifié auprès de Garmin, stocké chiffré en base et le statut passe à connecté.
 
-- Étant donné que la connexion OAuth est établie pour la première fois,
-  quand le callback est traité,
-  alors les activités des 90 derniers jours sont importées en arrière-plan et une notification confirme le nombre d'activités importées.
+- Étant donné que la connexion est établie pour la première fois,
+  quand la synchronisation démarre,
+  alors les activités des 120 derniers jours sont importées par lots et une notification confirme leur nombre.
 
-- Étant donné que je refuse l'autorisation sur la page Strava,
-  quand je suis redirigé vers l'application,
-  alors un message informatif s'affiche _"Connexion annulée"_ et le statut reste `disconnected`.
-
-- Étant donné qu'un callback arrive sans paramètre `state` valide,
-  quand la requête est reçue,
-  alors elle est rejetée avec une erreur 403 et aucun token n'est stocké.
+- Étant donné que le jeton est illisible ou refusé par Garmin,
+  quand je valide,
+  alors un message l'indique et rien n'est stocké.
 
 ---
 
-### US-10 : Connexion au compte Whoop via OAuth
+### US-10 : Connexion au compte Garmin — santé
 
-_En tant qu'_ **Athlète** possédant un bracelet Whoop,
-_je veux_ connecter mon compte Whoop via OAuth 2.0,
-_afin de_ synchroniser mes données de récupération et permettre au Coach IA de croiser charge externe et charge interne.
+_En tant qu'_ **Athlète** possédant une montre Garmin,
+_je veux_ synchroniser mes données de santé,
+_afin de_ permettre au Coach IA de croiser charge d'entraînement et récupération.
 
 **Critères d'acceptation :**
 
-- Étant donné que je clique sur "Connecter Whoop" et que j'autorise l'accès,
-  quand le callback est traité,
-  alors les métriques des 30 derniers jours sont importées dans `daily_metrics`.
+- Étant donné que Garmin est connecté,
+  quand la première synchronisation est terminée,
+  alors les mesures des 30 derniers jours sont dans `daily_metrics`.
 
-- Étant donné que la connexion vient d'être établie,
-  quand je retourne sur le dashboard,
-  alors la jauge de récupération affiche le score du jour et les données de sommeil de la nuit précédente sont visibles.
+- Étant donné que ma montre ne calcule pas Training Readiness,
+  quand j'ouvre le dashboard,
+  alors le score de récupération vient de Body Battery et cette origine est affichée.
 
-- Étant donné que l'API Whoop retourne une erreur 503 lors d'une sync,
-  quand la requête est exécutée,
-  alors les données existantes sont conservées et un message avertit _"Whoop indisponible, les données peuvent ne pas être à jour"_.
+- Étant donné que Garmin est indisponible,
+  quand une synchronisation est lancée,
+  alors les données existantes sont conservées et un message l'indique.
 
 ---
 
@@ -268,9 +266,9 @@ _afin de_ forcer le rafraîchissement de mes données après une activité réce
 
 **Critères d'acceptation :**
 
-- Étant donné que Strava ou Whoop est connecté,
+- Étant donné que Garmin est connecté,
   quand je clique sur "Synchroniser maintenant",
-  alors une requête est envoyée à `/api/sync/strava` et/ou `/api/sync/whoop`, un spinner s'affiche et seules les données postérieures à la dernière sync sont importées.
+  alors une requête est envoyée à `/api/sync/garmin`, un spinner s'affiche et seules les données postérieures à la dernière sync sont importées.
 
 - Étant donné que la synchronisation est terminée avec succès,
   quand la réponse API est reçue,
@@ -289,20 +287,20 @@ _afin de_ forcer le rafraîchissement de mes données après une activité réce
 ### US-12 : Déconnexion d'une intégration
 
 _En tant qu'_ **Athlète**,
-_je veux_ déconnecter Strava ou Whoop de mon compte,
+_je veux_ déconnecter Garmin de mon compte,
 _afin de_ révoquer les accès accordés tout en conservant les données déjà importées.
 
 **Critères d'acceptation :**
 
 - Étant donné que je clique sur "Déconnecter" et que je confirme dans la modale,
   quand l'action est validée,
-  alors les tokens sont supprimés de la base, le statut passe à `disconnected` et une requête de révocation est envoyée à l'API tierce.
+  alors le jeton est supprimé de la base et le statut passe à déconnecté. (Aucune révocation à distance connue avec l'accès personnel.)
 
-- Étant donné que je déconnecte Strava ou Whoop,
+- Étant donné que je déconnecte Garmin,
   quand la déconnexion est confirmée,
   alors toutes les activités ou données précédemment importées sont conservées en base et restent visibles dans `/workouts` ou `/health`.
 
-- Étant donné que la requête de révocation envoyée à l'API Strava échoue,
+- Étant donné que la suppression du jeton échoue,
   quand l'erreur est reçue,
   alors aucun token n'est pas supprimé, le statut reste `connected`, et un message d'erreur
   s'affiche : "La déconnexion a échoué. Réessaie dans un instant.".
@@ -377,7 +375,7 @@ _afin de_ vérifier que mes séances sont correctement enregistrées et que les 
 
 **Critères d'acceptation :**
 
-- Étant donné que j'ai des activités importées depuis Strava,
+- Étant donné que j'ai des activités importées depuis Garmin,
   quand j'accède à `/workouts`,
   alors une liste paginée (20 par page) s'affiche, triée par date décroissante, avec titre, sport, date, durée et TSS calculé.
 
@@ -505,7 +503,7 @@ _afin de_ planifier un entraînement ou ajouter une activité non généré par 
 
 _En tant qu'_ **Athlète**,
 _je veux_ enregistrer manuellement une activité que j'ai réalisée,
-_afin de_ maintenir mon historique complet même sans intégration Strava active.
+_afin de_ maintenir mon historique complet même sans intégration Garmin active.
 
 **Critères d'acceptation :**
 
@@ -575,7 +573,7 @@ _afin de_ obtenir des conseils d'entraînement précis et actionnables adaptés 
 
 **Critères d'acceptation :**
 
-- Étant donné que je suis sportif dans un sport quelquonque avec des données liées à celui-ci, une valeur de TSB et une récupération Whoop
+- Étant donné que je suis sportif dans un sport quelquonque avec des données liées à celui-ci, une valeur de TSB et une récupération
   quand j'envoie le message _"Est-ce que je peux faire ma séance d'ujourd'hui ?"_,
   alors la réponse mentionne explicitement mon TSB et mon score de récupération, et propose une adaptation si nécessaire avec justification physiologique.
 
@@ -593,12 +591,12 @@ _afin de_ obtenir des conseils d'entraînement précis et actionnables adaptés 
 
 **Exemple concret :**
 
-> **Profil :** Cycliste, FTP 260 W, connecté Whoop.
-> **Données du jour :** TSB = -25 (Fatigué), récupération Whoop = 28 % (rouge), séance planifiée = intervalles seuil 3×10 min.
+> **Profil :** Cycliste, FTP 260 W, connecté Garmin.
+> **Données du jour :** TSB = -25 (Fatigué), récupération = 28 % (rouge), séance planifiée = intervalles seuil 3×10 min.
 >
 > **Message envoyé :** _"Est-ce que je peux faire ma séance d'aujourd'hui ?"_
 >
-> **Réponse attendue du Coach :** > _"Ton TSB est à **-25** et ta récupération Whoop n'est qu'à **28 %** — ton organisme accuse une fatigue importante. Tes intervalles seuil (3×10 min à ~250 W) risquent de creuser encore la dette. Je te propose de remplacer par une sortie endurance de 1 h à 65 % FTP (~170 W) pour maintenir le volume sans aggraver la charge. On réévaluera demain avec tes nouvelles données de récupération."_
+> **Réponse attendue du Coach :** > _"Ton TSB est à **-25** et ta récupération n'est qu'à **28 %** — ton organisme accuse une fatigue importante. Tes intervalles seuil (3×10 min à ~250 W) risquent de creuser encore la dette. Je te propose de remplacer par une sortie endurance de 1 h à 65 % FTP (~170 W) pour maintenir le volume sans aggraver la charge. On réévaluera demain avec tes nouvelles données de récupération."_
 
 ---
 
@@ -628,7 +626,7 @@ _afin de_ recevoir des conseils immédiatement compréhensibles et directement a
 >
 > **Message envoyé :** _"À quelle intensité faire ma séance de seuil demain ?"_
 >
-> **Réponse attendue du Coach :** > _"Pour ta séance de seuil, vise une allure de **4'45/km à 4'30/km** — soit environ **85-88 % de ta VMA**. Ça te place en zone seuil. Prévois 3×10 min avec 2 min de récupération en trottant à 6'00/km (endurance fondamentale)."_
+> **Réponse attendue du Coach :** > _"Pour ta séance de seuil, vise une allure de **4'25/km à 4'16/km** — soit environ **85-88 % de ta VMA**. Ça te place en zone seuil. Prévois 3×10 min avec 2 min de récupération en trottant à 6'00/km (endurance fondamentale)."_
 
 ---
 
@@ -674,13 +672,13 @@ _afin de_ être informé proactivement des risques ou opportunités sans avoir �
   quand j'ouvre `/chat`,
   alors le Coach affiche un message de compte à rebours avec des conseils adaptés à la phase de préparation.
 
-- Étant donné qu'une source de données n'est pas connectée (ex : Whoop),
+- Étant donné qu'une source de données n'est pas connectée (ex : Garmin),
   quand j'ouvre `/chat`,
   alors aucune alerte liée à cette source n'est générée et le Coach fonctionne avec les données disponibles.
 
 **Exemple concret :**
 
-> **Données du jour :** Récupération Whoop = 22 % (rouge), séance planifiée = intervalles VO2max 5×3 min, objectif "Marathon de Paris" dans 3 jours.
+> **Données du jour :** Récupération = 22 % (rouge), séance planifiée = intervalles VO2max 5×3 min, objectif "Marathon de Paris" dans 3 jours.
 >
 > **Alertes affichées à l'ouverture du chat :**
 >
@@ -828,7 +826,7 @@ _afin de_ recevoir des conseils précis et à jour reflétant mon état physiolo
 **Exemple concret :**
 
 > **Contexte injecté à 7h43 un mardi :**
-> profil : coureur, VMA 16 km/h, objectif "Semi de Lyon" dans 18 jours · récupération Whoop : 61 %, sommeil 7h12 · CTL 48 / ATL 55 / TSB -7 · séance du jour : tempo 45 min
+> profil : coureur, VMA 16 km/h, objectif "Semi de Lyon" dans 18 jours · récupération : 61 %, sommeil 7h12 · CTL 48 / ATL 55 / TSB -7 · séance du jour : tempo 45 min
 >
 > **Message envoyé :** _"Comment aborder ma séance de ce matin ?"_
 >
@@ -956,8 +954,8 @@ _afin de_ organiser mon historique de conversations et supprimer les échanges o
 | US-06 | Création d'un objectif sportif              | EPIC-02 |
 | US-07 | Visualisation et suivi des objectifs        | EPIC-02 |
 | US-08 | Modification et suppression d'un objectif   | EPIC-02 |
-| US-09 | Connexion Strava via OAuth                  | EPIC-03 |
-| US-10 | Connexion Whoop via OAuth                   | EPIC-03 |
+| US-09 | Connexion Garmin — activités                 | EPIC-03 |
+| US-10 | Connexion Garmin — santé                     | EPIC-03 |
 | US-11 | Synchronisation manuelle                    | EPIC-03 |
 | US-12 | Déconnexion d'une intégration               | EPIC-03 |
 | US-13 | Calcul et affichage CTL / ATL / TSB         | EPIC-04 |

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { Card, Progress } from "@/components/ui";
 import { Calendar, Clock, Zap, Activity } from "lucide-react";
-import { getSportColor } from "@/lib/utils";
+import { getSportColor, toLocalDateString } from "@/lib/utils";
 import { WeatherDayBadge } from "@/components/weather/weather-day-badge";
 import { useWeatherForecast } from "@/lib/hooks/useWeatherForecast";
 
@@ -51,7 +51,7 @@ export function WeekCalendar({
   const formatHours = (minutes: number) => {
     const h = Math.floor(minutes / 60);
     const m = minutes % 60;
-    return `${h}h${m > 0 ? m.toString().padStart(2, "0") : ""}m`;
+    return `${h}h${m > 0 ? m.toString().padStart(2, "0") : ""}`;
   };
   const getPercent = (value: number, target: number) =>
     target > 0 ? Math.round((value / target) * 100) : 0;
@@ -181,7 +181,7 @@ export function WeekCalendar({
                   {day.dayNumber}
                 </p>
                 {(() => {
-                  const dateStr = day.date.toISOString().split("T")[0];
+                  const dateStr = toLocalDateString(day.date);
                   const forecast = forecastMap?.get(dateStr);
                   if (!forecast) return null;
                   return (
@@ -233,7 +233,7 @@ export function WeekCalendar({
                             {activity.status === "completed"
                               ? "Fait"
                               : activity.status === "skipped"
-                              ? "Annulé"
+                              ? "Manquée"
                               : "Planifié"}
                           </span>
                         </div>

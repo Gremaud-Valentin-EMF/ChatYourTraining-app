@@ -5,7 +5,7 @@ import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import { MessageSquare, X } from "lucide-react";
-import { Spinner } from "@/components/ui";
+import { Button, Spinner } from "@/components/ui";
 import {
   TrainingLoadChart,
   RecoveryGauge,
@@ -15,7 +15,16 @@ import {
   WeekCalendar,
 } from "@/components/dashboard";
 import { DailyFatigueModal } from "@/components/dashboard/daily-fatigue-modal";
-import { toLocalDateString } from "@/lib/utils";
+import { formatDateShort, getRecoverySourceLabel, toLocalDateString } from "@/lib/utils";
+import {
+  getLoadAlert,
+  isTooHardToday,
+  pickActiveObjective,
+  summarizeWeek,
+  upcomingObjectives,
+} from "@/lib/dashboard";
+import { getPlannedTss } from "@/lib/sessions";
+import { extendTrainingLoad } from "@/lib/calculations/training-load";
 
 interface TrainingLoadDataPoint {
   date: string;
@@ -44,6 +53,9 @@ interface RecoveryContext {
   score: number | null;
   average7d: number | null;
   deltaPercent: number | null;
+  /** Jour de la mesure affichée. */
+  date: string | null;
+  source: string | null;
 }
 
 interface HealthContext {
@@ -55,7 +67,7 @@ interface HealthContext {
   sleepHours?: number;
   sleepDebtHours?: number;
   sleepTrendHours?: number;
-  strain?: number;
+  stress?: number;
 }
 
 interface ObjectiveInsights {
@@ -73,7 +85,8 @@ interface DailyMetric {
   resting_hr?: number | null;
   sleep_duration_minutes?: number | null;
   sleep_score?: number | null;
-  strain?: number | null;
+  avg_stress?: number | null;
+  recovery_source?: string | null;
 }
 
 function WelcomeBanner({ name }: { name: string }) {
@@ -137,13 +150,14 @@ export default function DashboardPage() {
       title: string;
       plannedDuration: number;
       actualDuration: number | null;
-      intensity: string;
+      intensity: string | null;
       tss: number;
       status: "planned" | "completed" | "skipped" | "in_progress";
     }>;
     recovery: RecoveryContext;
     healthData: HealthContext;
     objectiveInsights?: ObjectiveInsights;
+    soonObjectives: Array<{ name: string; days: number }>;
   } | null>(null);
   const [trainingLoadData, setTrainingLoadData] = useState<
     TrainingLoadDataPoint[]
@@ -189,7 +203,9 @@ export default function DashboardPage() {
       }
 
       // Load next objective
-      let objective = null;
+      let objective: { name: string; date: string; priority: "A" | "B" | "C" } | null =
+        null;
+      let soonObjectives: Array<{ name: string; days: number }> = [];
       let objectiveInsights: ObjectiveInsights | undefined;
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -198,15 +214,27 @@ export default function DashboardPage() {
           .select("name, event_date, priority")
           .eq("user_id", user.id)
           .gte("event_date", today)
-          .order("event_date")
-          .limit(1);
-        if (objData?.[0]) {
+          .order("event_date");
+        const active = pickActiveObjective<{
+          name: string;
+          event_date: string;
+          priority: "A" | "B" | "C";
+        }>(objData ?? [], today);
+        if (active) {
           objective = {
-            name: objData[0].name,
-            date: objData[0].event_date,
-            priority: objData[0].priority as "A" | "B" | "C",
+            name: active.name,
+            date: active.event_date,
+            priority: active.priority,
           };
         }
+        soonObjectives = upcomingObjectives<{
+          name: string;
+          event_date: string;
+          priority: string;
+        }>(
+          objData ?? [],
+          today
+        ).map(({ name, days }) => ({ name, days }));
       } catch {
         // No objective found
       }
@@ -295,41 +323,6 @@ export default function DashboardPage() {
         } catch {
           // Unable to compute plan insights, leave undefined
         }
-        if (!objectiveInsights) {
-          const objectiveDate = new Date(objective.date);
-          const planStart = new Date(objectiveDate);
-          planStart.setDate(planStart.getDate() - 70);
-          const totalDays = Math.max(
-            1,
-            Math.round(
-              (objectiveDate.getTime() - planStart.getTime()) /
-                (1000 * 60 * 60 * 24)
-            )
-          );
-          const elapsedDays = Math.min(
-            totalDays,
-            Math.max(
-              0,
-              Math.round(
-                (new Date().getTime() - planStart.getTime()) /
-                  (1000 * 60 * 60 * 24)
-              )
-            )
-          );
-          const completionRatio = Math.min(1, elapsedDays / totalDays);
-          const confidenceScore = Math.round(completionRatio * 100);
-          let confidenceLabel: "Haute" | "Moyenne" | "Faible" = "Moyenne";
-          if (confidenceScore >= 75) confidenceLabel = "Haute";
-          else if (confidenceScore < 50) confidenceLabel = "Faible";
-
-          objectiveInsights = {
-            completion: completionRatio,
-            completedMinutes: 0,
-            totalMinutes: 0,
-            confidenceScore,
-            confidenceLabel,
-          };
-        }
       }
 
       // Load sports for mapping
@@ -369,7 +362,7 @@ export default function DashboardPage() {
         title: string;
         plannedDuration: number;
         actualDuration: number | null;
-        intensity: string;
+        intensity: string | null;
         tss: number;
         status: "planned" | "completed" | "skipped" | "in_progress";
       }> = [];
@@ -378,7 +371,7 @@ export default function DashboardPage() {
         const { data: activities } = await (supabase as any)
           .from("activities")
           .select(
-            "id, title, planned_duration_minutes, actual_duration_minutes, intensity, tss, status, sport_id"
+            "id, title, planned_duration_minutes, actual_duration_minutes, intensity, tss, status, sport_id, manual:raw_data->_manual"
           )
           .eq("user_id", user.id)
           .eq("scheduled_date", today);
@@ -423,6 +416,7 @@ export default function DashboardPage() {
               tss: number | null;
               status: string;
               sport_id: string | null;
+              manual?: unknown;
             }) => {
             const sport = activity.sport_id ? sportMap[activity.sport_id] : undefined;
             return {
@@ -434,10 +428,13 @@ export default function DashboardPage() {
               plannedDuration:
                 activity.planned_duration_minutes ||
                 activity.actual_duration_minutes ||
-                60,
+                0,
               actualDuration: activity.actual_duration_minutes || null,
-              intensity: activity.intensity || "endurance",
-              tss: activity.tss || 0,
+              intensity: activity.intensity,
+              tss:
+                (activity.status === "completed"
+                  ? activity.tss
+                  : getPlannedTss(activity)) || 0,
               status: activity.status as
                 | "planned"
                 | "completed"
@@ -457,21 +454,31 @@ export default function DashboardPage() {
         score: null,
         average7d: null,
         deltaPercent: null,
+        date: null,
+        source: null,
       };
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const { data: metricsData } = await (supabase as any)
           .from("daily_metrics")
           .select(
-            "date, recovery_score, hrv_ms, resting_hr, sleep_duration_minutes, sleep_score, strain"
+            "date, recovery_score, hrv_ms, resting_hr, sleep_duration_minutes, sleep_score, avg_stress, recovery_source"
           )
           .eq("user_id", user.id)
+          .lte("date", today)
           .order("date", { ascending: false })
-          .limit(7);
+          .limit(14);
 
-        const metrics: DailyMetric[] = metricsData
-          ? (metricsData as DailyMetric[])
-          : [];
+        // Une saisie de ressenti seule ne doit pas masquer la dernière mesure.
+        const metrics: DailyMetric[] = ((metricsData ?? []) as DailyMetric[])
+          .filter(
+            (m) =>
+              m.recovery_score != null ||
+              m.hrv_ms != null ||
+              m.resting_hr != null ||
+              m.sleep_duration_minutes != null
+          )
+          .slice(0, 7);
         const latestMetrics = metrics[0];
         if (latestMetrics) {
           const averageRecoveryValues = metrics
@@ -519,7 +526,9 @@ export default function DashboardPage() {
               ? (latestSleepMinutes - metrics[1].sleep_duration_minutes) / 60
               : undefined;
 
-          const debtSample = metrics.slice(1, 4);
+          const debtSample = metrics
+            .slice(1, 4)
+            .filter((m) => typeof m.sleep_duration_minutes === "number");
           const sleepDebtMinutes = debtSample.reduce((sum, metric) => {
             if (
               metric.sleep_duration_minutes !== null &&
@@ -548,6 +557,8 @@ export default function DashboardPage() {
                 ? ((latestRecoveryScore - averageRecovery) / averageRecovery) *
                   100
                 : null,
+            date: latestMetrics.date,
+            source: latestMetrics.recovery_source ?? null,
           };
 
           healthData = {
@@ -559,7 +570,7 @@ export default function DashboardPage() {
             sleepHours,
             sleepDebtHours,
             sleepTrendHours,
-            strain: latestMetrics.strain || undefined,
+            stress: latestMetrics.avg_stress ?? undefined,
           };
         }
       } catch {
@@ -569,6 +580,7 @@ export default function DashboardPage() {
       // US-13 / AC4: read pre-computed CTL/ATL/TSB from `training_load` (no
       // on-the-fly recompute) so the dashboard renders fast. The series is kept
       // up to date by recomputeAndStoreTrainingLoad on every activity mutation.
+      let currentCtl: number | null = null;
       try {
         /* eslint-disable @typescript-eslint/no-explicit-any */
         const chartWindowStart = new Date();
@@ -591,21 +603,19 @@ export default function DashboardPage() {
         setActivityDays(totalActivityDays || 0);
 
         if (loadRows && loadRows.length > 0) {
-          setTrainingLoadData(
+          const series = extendTrainingLoad(
             loadRows.map(
-              (r: {
-                date: string;
-                atl: number;
-                ctl: number;
-                tsb: number;
-              }) => ({
+              (r: { date: string; atl: number; ctl: number; tsb: number }) => ({
                 date: r.date,
                 atl: Number(r.atl),
                 ctl: Number(r.ctl),
                 tsb: Number(r.tsb),
               })
-            )
+            ),
+            today
           );
+          currentCtl = series[series.length - 1]?.ctl ?? null;
+          setTrainingLoadData(series);
         } else {
           setTrainingLoadData([]);
         }
@@ -633,12 +643,22 @@ export default function DashboardPage() {
         const { data: weekActivities } = await (supabase as any)
           .from("activities")
           .select(
-            "id, title, scheduled_date, status, sport_id, planned_duration_minutes, actual_duration_minutes, tss, intensity"
+            "id, title, scheduled_date, status, sport_id, planned_duration_minutes, actual_duration_minutes, tss, intensity, manual:raw_data->_manual"
           )
           .eq("user_id", user.id)
           .gte("scheduled_date", weekStart)
           .lte("scheduled_date", weekEnd)
           .order("scheduled_date");
+
+        const { data: volumes } = await supabase
+          .from("user_sports")
+          .select("target_hours_per_week")
+          .eq("user_id", user.id);
+        // Le volume du profil est global et recopié sur chaque sport.
+        const profileHours = Math.max(
+          0,
+          ...(volumes ?? []).map((v) => Number(v.target_hours_per_week) || 0)
+        );
 
         // Group activities by date
         const activitiesByDate: Record<string, typeof weekActivities> = {};
@@ -651,12 +671,6 @@ export default function DashboardPage() {
 
         // Build week data
         const week: WeekDayData[] = [];
-        let completedMinutes = 0;
-        let completedTss = 0;
-        let targetMinutes = 0;
-        let targetTss = 0;
-        let completedSessions = 0;
-        let targetSessions = 0;
 
         for (let i = 0; i < 7; i++) {
           const date = new Date(monday);
@@ -690,49 +704,19 @@ export default function DashboardPage() {
               })
             ),
           });
-
-          // Calculate week stats
-          dayActivities.forEach(
-            (a: {
-              status: string;
-              planned_duration_minutes?: number | null;
-              actual_duration_minutes?: number | null;
-              tss?: number | null;
-            }) => {
-              const hasPlannedDuration =
-                a.planned_duration_minutes !== null &&
-                a.planned_duration_minutes !== undefined;
-              const isPlannedSession =
-                a.status !== "completed" || hasPlannedDuration;
-
-              if (isPlannedSession) {
-                targetSessions += 1;
-                targetMinutes += a.planned_duration_minutes ?? 0;
-                targetTss += a.tss || 0;
-              }
-
-              if (a.status === "completed") {
-                completedSessions += 1;
-                const actualMinutes =
-                  a.actual_duration_minutes ??
-                  a.planned_duration_minutes ??
-                  0;
-                completedMinutes += actualMinutes;
-                completedTss += a.tss || 0;
-              }
-            }
-          );
         }
 
         setWeekData(week);
-        setWeekStats({
-          completedMinutes,
-          targetMinutes,
-          completedTss,
-          targetTss,
-          completedSessions,
-          targetSessions,
-        });
+        setWeekStats(
+          summarizeWeek(
+            (weekActivities ?? []).map(
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              (a: any) => ({ ...a, planned_tss: getPlannedTss(a) })
+            ),
+            profileHours || null,
+            currentCtl
+          )
+        );
       } catch {
         // Initialize empty week
         const week: WeekDayData[] = [];
@@ -765,6 +749,7 @@ export default function DashboardPage() {
         recovery,
         healthData,
         objectiveInsights,
+        soonObjectives,
       });
     } catch (error) {
       console.error("Error loading dashboard data:", error);
@@ -793,13 +778,13 @@ export default function DashboardPage() {
 
         const { data: todayMetrics } = await supabase
           .from("daily_metrics")
-          .select("date")
+          .select("fatigue_level")
           .eq("user_id", user.id)
           .eq("date", today)
           .maybeSingle();
 
-        // Only show modal if no metrics entry for today
-        if (!todayMetrics) {
+        // Garmin peut déjà avoir créé la ligne du jour : seul le ressenti compte.
+        if (todayMetrics?.fatigue_level == null) {
           setIsDailyFatigueModalOpen(true);
         }
 
@@ -820,15 +805,13 @@ export default function DashboardPage() {
 
       const today = toLocalDateString(new Date());
 
-      // Insert or update daily_metrics with fatigue (stored as strain)
       const { error } = await supabase
         .from("daily_metrics")
         .upsert(
           {
             user_id: user.id,
             date: today,
-            strain: fatigue,
-            source: "manual",
+            fatigue_level: fatigue,
           },
           {
             onConflict: "user_id,date",
@@ -859,6 +842,10 @@ export default function DashboardPage() {
     trainingLoadData.length > 0
       ? trainingLoadData[trainingLoadData.length - 1]
       : { atl: 0, ctl: 0, tsb: 0 };
+  const todayStr = toLocalDateString(new Date());
+  const recoveryIsToday = userData?.recovery.date === todayStr;
+  // Sous 7 jours d'activité, le TSB n'est pas affiché : pas d'alerte non plus.
+  const loadAlert = activityDays >= 7 ? getLoadAlert(latestLoad.tsb) : null;
 
   return (
     <div className="space-y-6">
@@ -875,6 +862,33 @@ export default function DashboardPage() {
             : "Jour de repos aujourd'hui. Profitez-en pour récupérer !"}
         </p>
       </div> */}
+
+      {userData?.soonObjectives.map((o) => (
+        <div
+          key={`${o.name}-${o.days}`}
+          className="rounded-2xl border border-accent/30 bg-accent/10 p-4 text-sm font-semibold"
+        >
+          🎯 {o.name} : J-{o.days}
+        </div>
+      ))}
+
+      {loadAlert && (
+        <div
+          role={loadAlert.level === "danger" ? "alert" : "status"}
+          className={
+            loadAlert.level === "danger"
+              ? "flex flex-col gap-3 rounded-2xl border border-error/40 bg-error/10 p-4 text-sm text-error sm:flex-row sm:items-center sm:justify-between"
+              : "rounded-2xl border border-secondary/40 bg-secondary/10 p-4 text-sm"
+          }
+        >
+          <span>{loadAlert.message}</span>
+          {loadAlert.level === "danger" && (
+            <Link href="/chat" className="shrink-0 font-semibold underline">
+              En parler au Coach IA
+            </Link>
+          )}
+        </div>
+      )}
 
       {/* Main grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -893,6 +907,12 @@ export default function DashboardPage() {
             score={userData?.recovery?.score ?? null}
             average={userData?.recovery?.average7d ?? null}
             deltaPercent={userData?.recovery?.deltaPercent ?? null}
+            staleDate={
+              userData?.recovery.date && !recoveryIsToday
+                ? formatDateShort(`${userData.recovery.date}T12:00:00`)
+                : null
+            }
+            source={getRecoverySourceLabel(userData?.recovery.source)}
           />
 
           {userData?.objective ? (
@@ -911,9 +931,10 @@ export default function DashboardPage() {
           ) : (
             <div className="bg-dark-card border border-dark-border rounded-2xl p-6">
               <h3 className="text-lg font-semibold mb-2">Prochain Objectif</h3>
-              <p className="text-muted text-sm">
-                Aucun objectif défini. Ajoutez un objectif dans votre profil !
-              </p>
+              <p className="mb-4 text-sm text-muted">Aucun objectif défini</p>
+              <Link href="/objectives">
+                <Button size="sm">Créer mon premier objectif</Button>
+              </Link>
             </div>
           )}
         </div>
@@ -922,7 +943,16 @@ export default function DashboardPage() {
       {/* Second row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {userData?.todayWorkouts && userData.todayWorkouts.length > 0 ? (
-          <TodayWorkout workouts={userData.todayWorkouts} />
+          <TodayWorkout
+            workouts={userData.todayWorkouts.map((w) => ({
+              ...w,
+              // Une mesure ancienne ne permet pas de juger la séance du jour.
+              tooHard: isTooHardToday(
+                recoveryIsToday ? userData.recovery.score : null,
+                w
+              ),
+            }))}
+          />
         ) : (
           <div className="bg-dark-card border border-dark-border rounded-2xl p-6">
             <h3 className="text-lg font-semibold mb-2">Séance du Jour</h3>
@@ -942,7 +972,7 @@ export default function DashboardPage() {
           sleepHours={userData?.healthData.sleepHours}
           sleepDebtHours={userData?.healthData.sleepDebtHours}
           sleepTrendHours={userData?.healthData.sleepTrendHours}
-          strain={userData?.healthData.strain}
+          stress={userData?.healthData.stress}
         />
       </div>
 

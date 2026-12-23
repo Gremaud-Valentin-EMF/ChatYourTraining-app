@@ -19,6 +19,12 @@ export type ActivityStatus =
   | "skipped"
   | "in_progress";
 export type IntegrationProvider = "strava" | "whoop" | "garmin" | "manual";
+export type CoachMemoryCategory =
+  | "injury"
+  | "equipment"
+  | "constraint"
+  | "preference"
+  | "other";
 export type ObjectivePriority = "A" | "B" | "C";
 export type ActivityStreamType =
   | "time"
@@ -34,6 +40,7 @@ export interface Database {
     Tables: {
       users: {
         Row: {
+          coach_welcomed_at: string | null;
           id: string;
           email: string;
           full_name: string | null;
@@ -51,6 +58,7 @@ export interface Database {
           updated_at: string;
         };
         Insert: {
+          coach_welcomed_at?: string | null;
           id: string;
           email: string;
           full_name?: string | null;
@@ -68,6 +76,7 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          coach_welcomed_at?: string | null;
           id?: string;
           email?: string;
           full_name?: string | null;
@@ -196,6 +205,7 @@ export interface Database {
       };
       objectives: {
         Row: {
+          sport_id: string | null;
           id: string;
           user_id: string;
           name: string;
@@ -212,6 +222,7 @@ export interface Database {
           updated_at: string;
         };
         Insert: {
+          sport_id?: string | null;
           id?: string;
           user_id: string;
           name: string;
@@ -228,6 +239,7 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          sport_id?: string | null;
           id?: string;
           user_id?: string;
           name?: string;
@@ -247,6 +259,7 @@ export interface Database {
       };
       activities: {
         Row: {
+          plan_id: string | null;
           id: string;
           user_id: string;
           sport_id: string;
@@ -276,6 +289,7 @@ export interface Database {
           updated_at: string;
         };
         Insert: {
+          plan_id?: string | null;
           id?: string;
           user_id: string;
           sport_id: string;
@@ -305,6 +319,7 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          plan_id?: string | null;
           id?: string;
           user_id?: string;
           sport_id?: string;
@@ -364,6 +379,12 @@ export interface Database {
       };
       daily_metrics: {
         Row: {
+          body_battery_wake: number | null;
+          body_battery_high: number | null;
+          body_battery_low: number | null;
+          avg_stress: number | null;
+          steps: number | null;
+          recovery_source: string | null;
           id: string;
           user_id: string;
           date: string;
@@ -390,6 +411,12 @@ export interface Database {
           updated_at: string;
         };
         Insert: {
+          body_battery_wake?: number | null;
+          body_battery_high?: number | null;
+          body_battery_low?: number | null;
+          avg_stress?: number | null;
+          steps?: number | null;
+          recovery_source?: string | null;
           id?: string;
           user_id: string;
           date: string;
@@ -416,6 +443,12 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          body_battery_wake?: number | null;
+          body_battery_high?: number | null;
+          body_battery_low?: number | null;
+          avg_stress?: number | null;
+          steps?: number | null;
+          recovery_source?: string | null;
           id?: string;
           user_id?: string;
           date?: string;
@@ -547,6 +580,7 @@ export interface Database {
       };
       chat_messages: {
         Row: {
+          attachment: Json | null;
           id: string;
           session_id: string;
           role: "user" | "assistant" | "system";
@@ -555,6 +589,7 @@ export interface Database {
           created_at: string;
         };
         Insert: {
+          attachment?: Json | null;
           id?: string;
           session_id: string;
           role: "user" | "assistant" | "system";
@@ -563,6 +598,7 @@ export interface Database {
           created_at?: string;
         };
         Update: {
+          attachment?: Json | null;
           id?: string;
           session_id?: string;
           role?: "user" | "assistant" | "system";
@@ -608,6 +644,55 @@ export interface Database {
         };
         Relationships: [];
       };
+      coach_memories: {
+        Row: {
+          id: string;
+          user_id: string;
+          category: CoachMemoryCategory;
+          content: string;
+          review_at: string | null;
+          source_message_id: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          user_id: string;
+          category: CoachMemoryCategory;
+          content: string;
+          review_at?: string | null;
+          source_message_id?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          category?: CoachMemoryCategory;
+          content?: string;
+          review_at?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
+      login_attempts: {
+        Row: {
+          email_hash: string;
+          failed_count: number;
+          first_failed_at: string;
+          locked_until: string | null;
+        };
+        Insert: {
+          email_hash: string;
+          failed_count?: number;
+          first_failed_at?: string;
+          locked_until?: string | null;
+        };
+        Update: {
+          failed_count?: number;
+          first_failed_at?: string;
+          locked_until?: string | null;
+        };
+        Relationships: [];
+      };
       weather_cache: {
         Row: {
           id: string;
@@ -646,7 +731,18 @@ export interface Database {
       [_ in never]: never;
     };
     Functions: {
-      [_ in never]: never;
+      register_failed_login: {
+        Args: { p_email_hash: string };
+        Returns: string | null;
+      };
+      accept_training_plan: {
+        Args: { p_message_id: string; p_plan_id: string; p_today: string; p_sessions: Json };
+        Returns: number;
+      };
+      apply_plan_adaptation: {
+        Args: { p_message_id: string; p_today: string; p_changes: Json };
+        Returns: number;
+      };
     };
     Enums: {
       [_ in never]: never;
@@ -678,4 +774,5 @@ export type IntegrationPreference = Tables<"integration_preferences">;
 export type ChatSession = Tables<"chat_sessions">;
 export type ChatMessage = Tables<"chat_messages">;
 export type TrainingLoad = Tables<"training_load">;
+export type CoachMemory = Tables<"coach_memories">;
 export type WeatherCache = Tables<"weather_cache">;

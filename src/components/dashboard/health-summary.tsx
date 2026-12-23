@@ -26,7 +26,7 @@ interface HealthSummaryProps {
   sleepHours?: number;
   sleepDebtHours?: number;
   sleepTrendHours?: number;
-  strain?: number;
+  stress?: number;
 }
 
 export function HealthSummary({
@@ -38,7 +38,7 @@ export function HealthSummary({
   sleepHours,
   sleepDebtHours,
   sleepTrendHours,
-  strain,
+  stress,
 }: HealthSummaryProps) {
   const formatSleep = (hours: number) => {
     const h = Math.floor(hours);
@@ -182,7 +182,7 @@ export function HealthSummary({
           </p>
           <Link href="/integrations">
             <Button variant="secondary" size="sm">
-              Connecter WHOOP
+              Connecter Garmin
             </Button>
           </Link>
         </div>
@@ -238,13 +238,13 @@ export function HealthSummary({
             </div>
           ))}
 
-          {strain !== undefined && (
+          {stress !== undefined && (
             <div className="flex items-center justify-between pt-3 border-t border-dark-200">
               <span className="text-sm text-muted-foreground">
-                Strain du jour
+                Stress moyen (0-100)
               </span>
               <span className="font-bold text-warning">
-                {strain.toFixed(1)}
+                {Math.round(stress)}
               </span>
             </div>
           )}

@@ -1,5 +1,6 @@
 import { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/types/database";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 const OWM_BASE_URL = "https://api.openweathermap.org/data/2.5";
 const CACHE_TTL_CURRENT_MIN = 30;
@@ -101,7 +102,7 @@ async function fetchForecast(lat: number, lon: number): Promise<unknown> {
 }
 
 async function getCachedOrFetch<T>(
-  supabase: SupabaseClient<Database>,
+  supabase: SupabaseClient<Database> | null,
   lat: number,
   lon: number,
   cacheType: "current" | "forecast",
@@ -110,6 +111,9 @@ async function getCachedOrFetch<T>(
 ): Promise<T> {
   const roundedLat = roundCoord(lat);
   const roundedLon = roundCoord(lon);
+
+  // Le cache est réservé au serveur (service-role) ; sans lui, appel direct.
+  if (!supabase) return fetchFn();
 
   // Check cache
   const { data: cached } = await supabase
@@ -172,14 +176,20 @@ function transformCurrentWeather(owmData: Record<string, unknown>): WeatherConte
   };
 }
 
-function transformForecast(owmData: Record<string, unknown>): ForecastDay[] {
+const localDate = (dt: number, offset: number) =>
+  new Date((dt + offset) * 1000).toISOString().slice(0, 10);
+const localHour = (dt: number, offset: number) =>
+  new Date((dt + offset) * 1000).getUTCHours();
+
+export function transformForecast(owmData: Record<string, unknown>): ForecastDay[] {
   const list = (owmData.list as Array<Record<string, unknown>>) || [];
+  // Décalage horaire du lieu, en secondes : les jours sont ceux de l'athlète.
+  const offset = (owmData.city as { timezone?: number } | undefined)?.timezone ?? 0;
   const dayMap = new Map<string, Array<Record<string, unknown>>>();
 
   // Group by day
   for (const item of list) {
-    const dt = item.dt as number;
-    const date = new Date(dt * 1000).toISOString().split("T")[0];
+    const date = localDate(item.dt as number, offset);
     if (!dayMap.has(date)) {
       dayMap.set(date, []);
     }
@@ -205,8 +215,8 @@ function transformForecast(owmData: Record<string, unknown>): ForecastDay[] {
 
     // Get midday entry (closest to 12:00)
     const middayItem = items.reduce((prev, curr) => {
-      const prevHour = new Date((prev.dt as number) * 1000).getHours();
-      const currHour = new Date((curr.dt as number) * 1000).getHours();
+      const prevHour = localHour(prev.dt as number, offset);
+      const currHour = localHour(curr.dt as number, offset);
       return Math.abs(currHour - 12) < Math.abs(prevHour - 12) ? curr : prev;
     });
 
@@ -240,7 +250,7 @@ function transformForecast(owmData: Record<string, unknown>): ForecastDay[] {
   return days;
 }
 
-function assessOutdoorFeasibility(
+export function assessOutdoorFeasibility(
   tempMaxC: number,
   windKmh: number,
   precipMm: number,
@@ -319,10 +329,10 @@ function assessGroundConditions(forecastDays: ForecastDay[]): GroundConditions {
 }
 
 export async function getWeatherContext(
-  supabase: SupabaseClient<Database>,
   lat: number,
   lon: number
 ): Promise<WeatherContext> {
+  const supabase = createAdminClient();
   const [currentData, forecastData] = await Promise.all([
     getCachedOrFetch(
       supabase,
@@ -347,7 +357,10 @@ export async function getWeatherContext(
   const forecast = [...forecastOriginal];
 
   // Ensure today is included in forecast
-  const todayStr = new Date().toISOString().split("T")[0];
+  const todayStr = localDate(
+    Math.floor(Date.now() / 1000),
+    (currentData as { timezone?: number }).timezone ?? 0
+  );
   const todayForecast = forecast.find((f) => f.date === todayStr);
 
   if (!todayForecast) {
@@ -367,10 +380,10 @@ export async function getWeatherContext(
       uv_index: current.uv_index,
       outdoor_feasibility: assessOutdoorFeasibility(
         current.temperature_c,
-        current.temperature_c,
         current.wind_speed_kmh,
         current.precipitation_mm,
-        current.snow_mm
+        current.snow_mm,
+        current.visibility_km
       ),
     });
   } else if (todayForecast) {

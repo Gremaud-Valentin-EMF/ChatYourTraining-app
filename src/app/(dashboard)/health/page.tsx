@@ -2,6 +2,12 @@
 
 import { useState, useEffect, useMemo } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { getRecoverySourceLabel, toLocalDateString } from "@/lib/utils";
+import { extendTrainingLoad } from "@/lib/calculations/training-load";
+import {
+  GarminSyncRequestError,
+  runGarminSync,
+} from "@/lib/integrations/garmin/browser-sync";
 import {
   Card,
   Badge,
@@ -48,7 +54,11 @@ interface DailyMetrics {
   sleep_start_at: string | null;
   sleep_end_at: string | null;
   sleep_needed_minutes: number | null;
-  strain: number | null;
+  avg_stress: number | null;
+  steps: number | null;
+  recovery_source: string | null;
+  body_battery_high: number | null;
+  body_battery_low: number | null;
   stress_level: number | null;
   mood: number | null;
   fatigue_level: number | null;
@@ -70,6 +80,7 @@ export default function HealthPage() {
   const [trainingLoad, setTrainingLoad] = useState<TrainingLoad[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSync, setLastSync] = useState<Date | null>(null);
   const [physio, setPhysio] = useState<{
     weight_kg: number | null;
@@ -102,22 +113,19 @@ export default function HealthPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [period]);
 
-  const syncWhoop = async () => {
+  const syncGarmin = async () => {
     if (isSyncing) return;
     setIsSyncing(true);
+    setSyncError(null);
     try {
-      const response = await fetch("/api/sync/whoop", {
-        method: "POST",
-      });
-
-      if (!response.ok) {
-        throw new Error("Sync failed");
-      }
-
+      await runGarminSync();
       await loadMetrics();
     } catch (error) {
-      console.error("Error syncing WHOOP:", error);
-      alert("Erreur lors de la synchronisation WHOOP");
+      setSyncError(
+        error instanceof GarminSyncRequestError
+          ? error.message
+          : "Garmin indisponible, les données peuvent ne pas être à jour"
+      );
     } finally {
       setIsSyncing(false);
     }
@@ -130,7 +138,7 @@ export default function HealthPage() {
       } = await supabase.auth.getUser();
       if (!user) return;
 
-      const today = new Date().toISOString().split("T")[0];
+      const today = toLocalDateString(new Date());
 
       // Check if entry exists
       const { data: existing } = await supabase
@@ -201,7 +209,7 @@ export default function HealthPage() {
         .from("daily_metrics")
         .select("*")
         .eq("user_id", user.id)
-        .gte("date", startDate.toISOString().split("T")[0])
+        .gte("date", toLocalDateString(startDate))
         .order("date");
 
       if (metricsError) {
@@ -217,7 +225,7 @@ export default function HealthPage() {
         .from("training_load")
         .select("*")
         .eq("user_id", user.id)
-        .gte("date", startDate.toISOString().split("T")[0])
+        .gte("date", toLocalDateString(startDate))
         .order("date");
 
       if (loadError) {
@@ -225,7 +233,24 @@ export default function HealthPage() {
       }
 
       if (loadData) {
-        setTrainingLoad(loadData);
+        const latest = loadData[loadData.length - 1];
+        const extended = extendTrainingLoad(
+          loadData.map((r) => ({
+            date: r.date,
+            atl: Number(r.atl),
+            ctl: Number(r.ctl),
+            tsb: Number(r.tsb),
+          })),
+          toLocalDateString(new Date())
+        );
+        setTrainingLoad(
+          latest
+            ? extended.map((r) => ({
+                ...r,
+                daily_tss: loadData.find((l) => l.date === r.date)?.daily_tss ?? 0,
+              }))
+            : []
+        );
       }
 
       const { data: physioData } = await supabase
@@ -246,7 +271,7 @@ export default function HealthPage() {
         .from("integrations")
         .select("last_sync_at")
         .eq("user_id", user.id)
-        .eq("provider", "whoop")
+        .eq("provider", "garmin")
         .single();
 
       if (integration?.last_sync_at) {
@@ -318,10 +343,10 @@ export default function HealthPage() {
   };
 
   const getStressStatus = (stress: number) => {
-    if (stress <= 2) return { label: "Faible", color: "text-success" };
-    if (stress <= 3) return { label: "Normal", color: "text-accent" };
-    if (stress <= 4)
-      return { label: "Légèrement Élevé", color: "text-warning" };
+    // Échelle de stress Garmin : 0-25 repos, 26-50 faible, 51-75 moyen, 76-100 élevé.
+    if (stress <= 25) return { label: "Repos", color: "text-success" };
+    if (stress <= 50) return { label: "Faible", color: "text-accent" };
+    if (stress <= 75) return { label: "Moyen", color: "text-warning" };
     return { label: "Élevé", color: "text-error" };
   };
 
@@ -361,18 +386,19 @@ export default function HealthPage() {
   const hrvBaselineMax = avgHRV + hrvStdDev;
 
   // Average resting HR
+  const restingValues = displayMetrics
+    .map((m) => m.resting_hr)
+    .filter((v): v is number => v !== null && v > 0);
   const avgRestingHR =
-    displayMetrics.length > 0
-      ? Math.round(
-          displayMetrics.reduce((sum, m) => sum + (m.resting_hr || 0), 0) /
-            displayMetrics.length
-        )
+    restingValues.length > 0
+      ? Math.round(restingValues.reduce((sum, v) => sum + v, 0) / restingValues.length)
       : 0;
 
   // Sleep debt (last 14 days, weighted toward recent days)
   const sleepDebtWindow = useMemo(() => {
     if (!metrics.length) return [];
-    return metrics.slice(-14);
+    // Une nuit non mesurée n'est pas une nuit blanche.
+    return metrics.slice(-14).filter((m) => m.sleep_duration_minutes !== null);
   }, [metrics]);
 
   const sleepDebt = sleepDebtWindow.reduce(
@@ -501,8 +527,8 @@ export default function HealthPage() {
     todayData?.hrv_ms !== undefined
       ? getHRVStatus(todayData.hrv_ms || 0, avgHRV || todayData.hrv_ms || 1)
       : null;
-  const stressStatus = todayData?.strain
-    ? getStressStatus(todayData.strain)
+  const stressStatus = todayData?.avg_stress
+    ? getStressStatus(todayData.avg_stress)
     : null;
 
   const formatSleepDuration = (mins: number) => {
@@ -864,10 +890,10 @@ export default function HealthPage() {
           <Button
             variant="secondary"
             leftIcon={<RefreshCw className="h-4 w-4" />}
-            onClick={syncWhoop}
+            onClick={syncGarmin}
             disabled={isSyncing}
           >
-            {isSyncing ? "Synchronisation..." : "Synchro WHOOP"}
+            {isSyncing ? "Synchronisation..." : "Synchroniser Garmin"}
             {lastSync && (
               <span className="text-xs text-muted ml-2">
                 il y a {formatTimeSince(lastSync)}
@@ -876,6 +902,18 @@ export default function HealthPage() {
           </Button>
         </div>
       </div>
+
+      {syncError && (
+        <p role="alert" className="rounded-xl border border-error/30 bg-error/10 p-4 text-sm text-error">
+          {syncError}
+        </p>
+      )}
+
+      {todayData && todayData.date !== toLocalDateString(new Date()) && (
+        <p className="rounded-xl border border-warning/30 bg-warning/10 p-4 text-sm text-warning">
+          Dernières mesures disponibles : {new Date(`${todayData.date}T12:00:00`).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" })}.
+        </p>
+      )}
 
       {/* Readiness Score - Score principal */}
       {readinessScore !== null && (
@@ -964,6 +1002,11 @@ export default function HealthPage() {
                   {recoveryStatus.label}
                 </Badge>
               )}
+              {getRecoverySourceLabel(todayData.recovery_source) && (
+                <p className="text-xs text-muted mt-2">
+                  Source : {getRecoverySourceLabel(todayData.recovery_source)}
+                </p>
+              )}
               {avgRecovery !== null && (
                 <p className="text-xs text-muted mt-2">
                   Moyenne ({period} jours) : {avgRecovery}%
@@ -972,7 +1015,7 @@ export default function HealthPage() {
             </>
           ) : (
             <p className="text-sm text-muted">
-              Connectez WHOOP pour afficher votre récupération.
+              Aucun score de récupération pour ce jour.
             </p>
           )}
         </Card>
@@ -1110,17 +1153,17 @@ export default function HealthPage() {
 
         <Card>
           <div className="flex items-center justify-between mb-2">
-            <span className="text-sm text-muted">Stress quotidien</span>
+            <span className="text-sm text-muted">Stress moyen Garmin</span>
             <Zap className="h-5 w-5 text-warning" />
           </div>
-          {todayData?.strain ? (
+          {todayData?.avg_stress ? (
             <>
               <p className="text-4xl font-bold mb-1">
-                {todayData.strain.toFixed(1)}
+                {todayData.avg_stress}
               </p>
               {stressStatus && (
                 <Badge
-                  variant={todayData.strain > 3 ? "warning" : "success"}
+                  variant={todayData.avg_stress > 50 ? "warning" : "success"}
                   size="sm"
                 >
                   {stressStatus.label}
@@ -1129,7 +1172,7 @@ export default function HealthPage() {
             </>
           ) : (
             <p className="text-sm text-muted">
-              Aucune mesure de strain pour aujourd&apos;hui.
+              Aucune mesure de stress pour aujourd&apos;hui.
             </p>
           )}
         </Card>

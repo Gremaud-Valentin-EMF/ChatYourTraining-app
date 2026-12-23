@@ -24,6 +24,7 @@ import {
   Clock,
   Trash2,
 } from "lucide-react";
+import { CoachMemories } from "@/components/profile/coach-memories";
 import type { Json } from "@/types/database";
 
 // ─── MVP sports, levels, limits (shared with onboarding) ─────────────────────
@@ -948,6 +949,8 @@ export default function ProfilePage() {
               </p>
             </div>
           </Card>
+
+          <CoachMemories />
 
           <Card>
             <div className="flex items-center gap-2 mb-4">

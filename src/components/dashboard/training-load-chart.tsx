@@ -151,7 +151,7 @@ export function TrainingLoadChart({
             jours d&apos;entraînement
           </p>
           <p className="text-sm text-muted opacity-75">
-            Connectez Strava ou ajoutez des activités pour suivre votre charge
+            Connectez Garmin ou ajoutez des activités pour suivre votre charge
             d&apos;entraînement
           </p>
         </div>

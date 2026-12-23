@@ -1,6 +1,6 @@
 # Prompt système — Points d'attention du coach IA
 
-Ce document décrit ce que le coach IA doit savoir analyser et signaler à l'utilisateur. Il est destiné à informer la rédaction du prompt système (`src/lib/openai/coach.ts`) et des appels d'analyse dédiés.
+Ce document décrit ce que le coach IA doit savoir analyser et signaler à l'utilisateur. Il est destiné à informer la rédaction du prompt système (`src/lib/coach/prompt.ts`) et des appels d'analyse dédiés.
 
 ---
 
@@ -142,7 +142,7 @@ Certains sujets touchent à la santé mais restent dans le domaine légitime du 
 - **Récupération sportive** : durée de sommeil recommandée pour la récupération, gestion des jours de repos, récupération active — dans le contexte de l'entraînement uniquement.
 - **Prévention des blessures** : renforcement préventif, échauffement, gestion de la charge pour éviter le surentraînement — pas de diagnostic ni de traitement.
 - **Hydratation à l'effort** : conseils généraux d'hydratation pendant et après l'entraînement.
-- **Sensations à l'effort** : interpréter les données physiologiques (FC, TSB, récupération Whoop) dans le contexte sportif.
+- **Sensations à l'effort** : interpréter les données physiologiques (FC, TSB, récupération) dans le contexte sportif.
 
 ### 2.3 Formulation recommandée lors d'un hors-périmètre
 

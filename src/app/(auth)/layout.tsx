@@ -47,7 +47,7 @@ export default function AuthLayout({
 
           <div className="space-y-4">
             {[
-              "Synchronisation Strava, Whoop & Garmin",
+              "Synchronisation Garmin",
               "Analyse ATL/CTL/TSB en temps réel",
               "Coach IA contextuel disponible 24/7",
             ].map((feature, index) => (
